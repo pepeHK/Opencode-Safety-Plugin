@@ -102,8 +102,13 @@ function splitStringValue(word: string, next: string | undefined): { value: stri
   return undefined
 }
 
-/** 先頭の変数の代入、包み、実行ファイルのパス、gitのサブコマンドの前のオプションを除いた形にする。 */
-export function canonicalCommand(piece: string, dialect: Dialect = "posix"): string {
+/** 中身の文字列をコマンドとして実行するシェル。 */
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "pwsh", "powershell"])
+/** 入れ子のシェルをたどる深さの上限。 */
+const MAX_DEPTH = 4
+
+/** 先頭の変数の代入、包み、実行ファイルのパス、gitのサブコマンドの前のオプションを除いた引数の並び。 */
+function canonicalWords(piece: string, dialect: Dialect): string[] {
   const words = splitWords(piece, dialect)
   let i = 0
   // 包みが入れ子でも、引数の数より多くは回らない。
@@ -127,26 +132,58 @@ export function canonicalCommand(piece: string, dialect: Dialect = "posix"): str
     if (name === "timeout" && DURATION.test(words[i] ?? "")) i++
   }
   const rest = words.slice(i)
-  if (rest.length === 0) return ""
+  if (rest.length === 0) return []
   rest[0] = programName(rest[0] ?? "")
   if (rest[0] === "git") {
     let j = 1
     while (j < rest.length && (rest[j] ?? "").startsWith("-")) j += GIT_OPTIONS_WITH_VALUE.has(rest[j] ?? "") ? 2 : 1
     rest.splice(1, j - 1)
   }
-  return rest.join(" ")
+  return rest
+}
+
+/** 先頭の変数の代入、包み、実行ファイルのパス、gitのサブコマンドの前のオプションを除いた形にする。 */
+export function canonicalCommand(piece: string, dialect: Dialect = "posix"): string {
+  return canonicalWords(piece, dialect).join(" ")
+}
+
+/**
+ * `sh -c '…'`・`bash -lc "…"`・`pwsh -Command "…"` の中身と、`eval` の引数。
+ * これらは中身を別のコマンドとして実行するため、中身も照合の対象にする。
+ */
+function innerScripts(words: readonly string[]): string[] {
+  const name = words[0] ?? ""
+  if (name === "eval") return words.length > 1 ? [words.slice(1).join(" ")] : []
+  if (!SHELLS.has(name)) return []
+  const powershell = name === "pwsh" || name === "powershell"
+  for (let j = 1; j < words.length; j++) {
+    const word = words[j] ?? ""
+    const command = powershell ? /^-(c|command|commandwithargs|cwa)$/i.test(word) : /^-[A-Za-z]*c[A-Za-z]*$/.test(word)
+    if (command) return words[j + 1] === undefined ? [] : [powershell ? words.slice(j + 1).join(" ") : (words[j + 1] ?? "")]
+    // オプションの並びが終わったら、スクリプトのファイル名なので中身は見えない。
+    if (!word.startsWith("-") && !word.startsWith("+")) return []
+  }
+  return []
 }
 
 /** 照合する候補。全体、各断片、記号で分けた部分と、それぞれの正規化した形。 */
-export function commandCandidates(content: string, segments: readonly string[], dialect: Dialect = "posix"): string[] {
+export function commandCandidates(
+  content: string,
+  segments: readonly string[],
+  dialect: Dialect = "posix",
+  depth = 0,
+): string[] {
   const candidates = new Set<string>()
   for (const source of [content, ...segments]) {
     for (const piece of [source, ...source.split(SEPARATORS)]) {
       const trimmed = piece.trim()
       if (trimmed === "") continue
       candidates.add(trimmed)
-      const canonical = canonicalCommand(trimmed, dialect)
-      if (canonical !== "") candidates.add(canonical)
+      const words = canonicalWords(trimmed, dialect)
+      if (words.length > 0) candidates.add(words.join(" "))
+      if (depth < MAX_DEPTH)
+        for (const script of innerScripts(words))
+          for (const inner of commandCandidates(script, [], dialect, depth + 1)) candidates.add(inner)
     }
   }
   return [...candidates]

@@ -737,6 +737,30 @@ test("askCommands: 包みや前置きのオプション、引用符でもすり�
     assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
 })
 
+test("askCommands: sh -c の中身と eval の引数も照合する", () => {
+  const ask = ["ssh *", "git push *"]
+  const posix = [
+    'bash -c "ssh vostro hostname"',
+    "sh -c 'ssh macmini-remote ls ~/vaults'",
+    'zsh -lc "ssh vostro"',
+    'sudo -u me sh -c "ssh vostro"',
+    'eval "ssh vostro"',
+    "bash -c \"bash -c 'ssh vostro'\"",
+    'env A=1 bash -ec "git -C x push"',
+    '/bin/sh -c "cd x && ssh vostro"',
+  ]
+  for (const command of posix)
+    assert.equal(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
+  for (const command of ['pwsh -Command "ssh vostro"', "powershell -NoProfile -c ssh vostro"])
+    assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  // 中身にないものや、スクリプトのファイルの実行は一致しない（中身は見えない）。
+  for (const command of ['bash -c "echo hi"', "bash ./deploy.sh", "sh -x run.sh"])
+    assert.notEqual(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
+  // 入れ子が深くても止まる。
+  const deep = 'bash -c "'.repeat(20) + "ssh vostro" + '"'.repeat(20)
+  assert.doesNotThrow(() => applyRules(shell(deep, { shell: "posix" }), [], ask))
+})
+
 test("askCommands: ワイルドカードが多くても照合は止まらない", () => {
   const started = performance.now()
   assert.ok(!globMatch("a".repeat(20_000), "*a*a*a*a*a*a*a*a*a*a*a*a*b"))
