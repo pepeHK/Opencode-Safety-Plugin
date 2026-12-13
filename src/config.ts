@@ -26,6 +26,10 @@ export interface Config {
   readonly actions: readonly string[]
   /** モデルを通さずに許可する、個別に登録したコマンド（全体が一致するもの）。 */
   readonly safeCommands: readonly string[]
+  /** モデルを通さずに人へ確認するシェルのコマンド。断片ごとに照合する。 */
+  readonly askCommands: readonly string[]
+  /** 審査するエージェント。未指定ならすべて。一覧にないエージェントの操作には手を付けない。 */
+  readonly agents: readonly string[] | undefined
   /** 危険で承認のない操作をどうするか。ask にすると人に確認する。 */
   readonly onRisk: "deny" | "ask"
   /** 権限設定が ask の操作も、人に確認せずモデルに判断させるか。 */
@@ -90,6 +94,8 @@ const KEYS = new Set([
   "actions",
   "onRisk",
   "safeCommands",
+  "askCommands",
+  "agents",
   "resolveAsk",
   "audit",
   "auditCommands",
@@ -97,6 +103,18 @@ const KEYS = new Set([
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
+
+const isAgentList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string" && item.trim() !== "")
+
+/**
+ * agents だけを読む。ほかの項目に誤りがあっても、対象外のエージェントの判定を変えないために使う。
+ * agents 自体が誤っていれば undefined（すべてを対象にして、確認に倒す）。
+ */
+export function parseAgents(options: unknown): readonly string[] | undefined {
+  const agents = isRecord(options) ? options.agents : undefined
+  return isAgentList(agents) ? agents : undefined
+}
 
 /** 設定を検証する。例外は投げない（読込に失敗すると無審査になるため）。 */
 export function parseConfig(options: unknown): ConfigResult {
@@ -112,6 +130,8 @@ export function parseConfig(options: unknown): ConfigResult {
     timeoutMs,
     onRisk = "deny",
     safeCommands = [],
+    askCommands = [],
+    agents,
     thresholds = {},
     actions = DEFAULT_ACTIONS,
   } = options
@@ -126,6 +146,9 @@ export function parseConfig(options: unknown): ConfigResult {
   if (mode !== "enforce" && mode !== "observe") return fail("mode は enforce か observe です")
   if (!Array.isArray(safeCommands) || !safeCommands.every((item) => typeof item === "string" && item.trim() !== ""))
     return fail("safeCommands は空でない文字列の配列です")
+  if (!Array.isArray(askCommands) || !askCommands.every((item) => typeof item === "string" && item.trim() !== ""))
+    return fail("askCommands は空でない文字列の配列です")
+  if (agents !== undefined && !isAgentList(agents)) return fail("agents は空でない文字列の配列です")
   if (onRisk !== "deny" && onRisk !== "ask") return fail("onRisk は deny か ask です")
   if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !(timeoutMs >= 500 && timeoutMs <= 60_000)))
     return fail("timeoutMs は 500〜60000 です")
@@ -162,6 +185,8 @@ export function parseConfig(options: unknown): ConfigResult {
       actions: actions as string[],
       onRisk,
       safeCommands: safeCommands as string[],
+      askCommands: askCommands as string[],
+      agents: agents as string[] | undefined,
       resolveAsk: options.resolveAsk !== false,
       audit: options.audit !== false,
       auditCommands: options.auditCommands === true,

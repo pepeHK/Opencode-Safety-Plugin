@@ -82,10 +82,10 @@ async function load(options: unknown, behavior: Options = {}) {
   }
   for (const name of behavior.without ?? []) delete (ctx as Record<string, unknown>)[name]
   const cleanup = await plugin.setup(ctx as never)
-  const evaluate = async (command: string, effect = "allow", action = "shell") => {
+  const evaluate = async (command: string, effect = "allow", action = "shell", extra: Record<string, unknown> = {}) => {
     hooks.get("tool.execute.before")?.({ tool: "shell", sessionID: "s", id: "c", input: { command } })
     hooks.get("shell.create.before")?.({ shell: "pwsh", command })
-    const event: any = { sessionID: "s", action, resources: [command], source: { id: "c" }, effect }
+    const event: any = { sessionID: "s", action, resources: [command], source: { id: "c" }, effect, ...extra }
     await hooks.get("permission.evaluate")?.(event)
     hooks.get("tool.execute.after")?.({ tool: "shell", sessionID: "s", id: "c" })
     return event as { effect: string; message?: string }
@@ -236,4 +236,46 @@ test("終了: 終わらない審査があっても、待ち続けない", async 
   const start = performance.now()
   await loaded.cleanup?.()
   assert.ok(performance.now() - start < 3000)
+})
+
+test("agents: 一覧にないエージェントの操作には手を付けない", async () => {
+  const loaded = await load({ model, audit: false, agents: ["build"] }, { probabilities: { irreversible: 0.9 } })
+  assert.equal((await loaded.evaluate("echo x > a.txt", "ask", "shell", { agent: "plan" })).effect, "ask")
+  assert.equal((await loaded.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "allow")
+  // エージェントが分からないときも、OpenCodeの判定のまま。
+  assert.equal((await loaded.evaluate("echo x > a.txt", "ask")).effect, "ask")
+  assert.equal(loaded.calls(), 0)
+  assert.equal((await loaded.evaluate("git push --force", "ask", "shell", { agent: "build" })).effect, "deny")
+  assert.ok(loaded.calls() > 0)
+  // 名前は大文字・小文字も含めて完全一致。違う名前や文字列以外も手を付けない。
+  for (const agent of ["Build", "general", 123, null])
+    assert.equal((await loaded.evaluate("echo x > a.txt", "ask", "shell", { agent })).effect, "ask", String(agent))
+  // 未指定なら、すべてのエージェントを審査する。
+  const all = await load({ model, audit: false })
+  assert.equal((await all.evaluate("make", "ask", "shell", { agent: "plan" })).effect, "allow")
+})
+
+test("askCommands: 承認があっても人に確認し、理由を伝える", async () => {
+  const loaded = await load({ model, audit: false, askCommands: ["git commit *"] }, { probabilities: { approved: 0.99 } })
+  const asked = await loaded.evaluate('git commit -m "x"', "ask", "shell", { agent: "build" })
+  assert.equal(asked.effect, "ask")
+  assert.match(asked.message ?? "", /^安全審査で要確認: 固定規則: 人の確認が必要な操作（askCommands）/)
+  assert.equal(loaded.calls(), 0)
+})
+
+test("askCommands: 権限設定が allow でも人に確認する", async () => {
+  const loaded = await load({ model, audit: false, askCommands: ["git commit *"] }, { probabilities: { approved: 0.99 } })
+  assert.equal((await loaded.evaluate("git commit -m x", "allow", "shell", { agent: "build" })).effect, "ask")
+})
+
+test("agents: ほかの項目の設定に誤りがあっても、対象外のエージェントの判定は変えない", async () => {
+  const loaded = await load({ model, agents: ["build"], askCommands: [" "] })
+  assert.equal((await loaded.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "allow")
+  assert.equal((await loaded.evaluate("echo x > a.txt", "ask", "shell", { agent: "plan" })).effect, "ask")
+  const asked = await loaded.evaluate("make", "allow", "shell", { agent: "build" })
+  assert.equal(asked.effect, "ask")
+  assert.match(asked.message ?? "", /設定の誤り/)
+  // agents 自体が誤っていれば、すべてを確認に回す。
+  const broken = await load({ model, agents: [] })
+  assert.equal((await broken.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "ask")
 })

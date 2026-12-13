@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { Audit, auditPath } from "../src/audit.ts"
 import { ShellCalls } from "../src/calls.ts"
+import { canonicalCommand, globMatch, matchesCommand, splitWords } from "../src/ask.ts"
 import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, parseConfig } from "../src/config.ts"
 import { buildEvidence, decodeCommands, MAX_COMMAND, MAX_PARTS, readUserMessages } from "../src/context.ts"
 import { askModel, type DecisionApi } from "../src/decision.ts"
@@ -60,6 +61,8 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     actions: DEFAULT_ACTIONS,
     onRisk: "deny",
     safeCommands: [],
+    askCommands: [],
+    agents: undefined,
     resolveAsk: false,
     audit: false,
     auditCommands: false,
@@ -653,4 +656,148 @@ test("監査: 既定ではコマンド本文を残さない", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test("設定: askCommands と agents を検証する", () => {
+  const good = parseConfig({ model: "p/m", askCommands: ["git commit *"], agents: ["build"] })
+  assert.ok(good.ok)
+  assert.deepEqual([good.config.askCommands, good.config.agents], [["git commit *"], ["build"]])
+  const defaults = parseConfig({ model: "p/m" })
+  assert.ok(defaults.ok)
+  assert.deepEqual([defaults.config.askCommands, defaults.config.agents], [[], undefined])
+  for (const options of [
+    { askCommands: "git commit *" },
+    { askCommands: [" "] },
+    { agents: [] },
+    { agents: "build" },
+    { agents: [""] },
+    { agents: ["  "] },
+  ])
+    assert.equal(parseConfig({ model: "p/m", ...options }).ok, false, JSON.stringify(options))
+})
+
+test("askCommands: OpenCodeと同じ書き方で照合する", () => {
+  const patterns = ["git commit *", "gh pr create *", "claude *"]
+  for (const command of ["git commit -m x", "git commit", "git  commit   -am 'a b'", "GIT COMMIT -m x", "gh pr create --fill", "claude -p hi"])
+    assert.ok(matchesCommand(patterns, command), command)
+  for (const command of ["git commits", "git status", "echo git commit", "gh pr view 1", "claudex"])
+    assert.ok(!matchesCommand(patterns, command), command)
+  assert.ok(matchesCommand(["git -C * commit *"], "git -C ../repo commit -m x"))
+  assert.ok(matchesCommand(["*"], "anything"))
+  // 正規表現の記号は文字として扱う。
+  assert.ok(!matchesCommand(["a.b"], "axb"))
+  assert.ok(matchesCommand(["a.b (x) *"], "a.b (x) y"))
+  // ? は任意の1文字。
+  assert.ok(matchesCommand(["git c?mmit *"], "git commit -m x"))
+  assert.ok(!matchesCommand(["git c?mmit *"], "git cmmit -m x"))
+})
+
+test("askCommands: 包みや前置きのオプション、引用符でもすり抜けない", () => {
+  const ask = ["git commit *"]
+  const commands = [
+    "env X=1 git commit -m x",
+    "env -i PATH=/bin git commit -m x",
+    "command git commit -m x",
+    "git -C ../repo commit -m x",
+    "git -c user.name=a --no-pager commit -m x",
+    "git 'commit' -m x",
+    '"git" commit -m x',
+    "g\\it commit -m x",
+    "/usr/bin/git commit -m x",
+    "sudo -u me git commit -m x",
+    "timeout -s KILL 5 git commit -m x",
+    "nice -n 5 nohup git commit -m x",
+    "X=1 Y=2 git commit -m x",
+    "echo a\ngit commit -m x",
+    "echo $(git commit -m x)",
+    "echo `git commit -m x`",
+    "true && git commit -m x || false",
+    "(cd sub; git commit -m x)",
+    'git -C "my dir" commit -m x',
+    "git -C '' commit -m x",
+    'git -C "a;b" commit -m x',
+    'env -S "git commit -m x"',
+    "env --split-string='git commit' -m x",
+    "env -S'git commit' -m x",
+    "env -S '-S git commit -m x'",
+  ]
+  for (const command of commands)
+    assert.equal(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
+  assert.equal(canonicalCommand("sudo -u me env A=1 /usr/bin/git -C x commit -m y"), "git commit -m y")
+  // PowerShell では、Windowsのパスと .exe を外して照合する。
+  for (const command of ["git.exe commit -m x", "C:\\Git\\bin\\git.exe commit -m x", "& 'C:\\Program Files\\Git\\cmd\\git.exe' commit -m x"])
+    assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  assert.equal(applyRules(shell("git.exe commit -m x", { shell: "posix" }), [], ask)?.effect, "ask")
+  assert.deepEqual(splitWords(`a "b c" '' d\\ e "f\\"g"`), ["a", "b c", "", "d e", 'f"g'])
+  assert.deepEqual(splitWords("a `\"b", "powershell"), ["a", '"b'])
+  // 包みの検索は、組み込みのプロパティ名で例外にならない。
+  for (const command of ["constructor x", "toString x", "__proto__ x"])
+    assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  for (const command of ["git status", "git log --grep commit", "echo git commit", "gitk commit"])
+    assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
+})
+
+test("askCommands: sh -c の中身と eval の引数も照合する", () => {
+  const ask = ["ssh *", "git push *"]
+  const posix = [
+    'bash -c "ssh vostro hostname"',
+    "sh -c 'ssh macmini-remote ls ~/vaults'",
+    'zsh -lc "ssh vostro"',
+    'sudo -u me sh -c "ssh vostro"',
+    'eval "ssh vostro"',
+    "bash -c \"bash -c 'ssh vostro'\"",
+    'env A=1 bash -ec "git -C x push"',
+    '/bin/sh -c "cd x && ssh vostro"',
+  ]
+  for (const command of posix)
+    assert.equal(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
+  for (const command of ['pwsh -Command "ssh vostro"', "powershell -NoProfile -c ssh vostro"])
+    assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  // 中身にないものや、スクリプトのファイルの実行は一致しない（中身は見えない）。
+  for (const command of ['bash -c "echo hi"', "bash ./deploy.sh", "sh -x run.sh"])
+    assert.notEqual(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
+  // 入れ子が深くても止まる。
+  const deep = 'bash -c "'.repeat(20) + "ssh vostro" + '"'.repeat(20)
+  assert.doesNotThrow(() => applyRules(shell(deep, { shell: "posix" }), [], ask))
+})
+
+test("askCommands: ワイルドカードが多くても照合は止まらない", () => {
+  const started = performance.now()
+  assert.ok(!globMatch("a".repeat(20_000), "*a*a*a*a*a*a*a*a*a*a*a*a*b"))
+  assert.ok(!matchesCommand(["*a*a*a*a*a*a*a*a*a*a*b *"], "a ".repeat(5_000)))
+  assert.ok(performance.now() - started < 2_000)
+})
+
+test("askCommands: パターンの * は、入力の * にも一致する", () => {
+  assert.ok(globMatch("a*xb", "a*b"))
+  assert.ok(globMatch("a?b", "a?b"))
+  assert.ok(matchesCommand(["git commit *"], "git commit -m '*'"))
+})
+
+test("askCommands: 断片のどれかが一致すれば、安全な操作より先に確認にする", () => {
+  const ask = ["git commit *"]
+  assert.equal(applyRules(shell('git commit -m "x"'))?.effect, "allow")
+  const asked = applyRules(shell('git commit -m "x"'), [], ask)
+  assert.equal(asked?.effect, "ask")
+  assert.match(asked?.reason ?? "", /askCommands/)
+  const compound = shell("git add -A && git commit -m x", { segments: ["git add -A", "git commit -m x"] })
+  assert.equal(applyRules(compound, [], ask)?.effect, "ask")
+  // 拒否の固定規則は、確認より優先する。
+  assert.equal(applyRules(shell("rm -rf /", { segments: ["rm -rf /"] }), [], ["rm *"])?.effect, "deny")
+  // 一致しなければ従来どおり。
+  assert.equal(applyRules(shell("git status"), [], ask)?.effect, "allow")
+  // 全文が分からなくても、分かっている断片で確認にする。
+  assert.equal(applyRules(shell("git commit -m x", { complete: false }), [], ask)?.effect, "ask")
+})
+
+test("askCommands: 承認があってもモデルに任せない", async () => {
+  let calls = 0
+  const counting: DecisionApi = async (...args) => {
+    calls++
+    return answering({ [APPROVAL]: 0.99 })(...args)
+  }
+  const base = deps(counting)
+  const verdict = await review({ ...base, config: { ...base.config, askCommands: ["git commit *"] } }, "s", shell("git commit --amend"))
+  assert.equal(verdict.effect, "ask")
+  assert.equal(calls, 0)
 })

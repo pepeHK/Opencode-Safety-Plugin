@@ -114,7 +114,7 @@ export async function review(
   try {
     // 極端に長いものは、解析にも時間をかけない。
     if (operation.content.length > MAX_COMMAND * MAX_PARTS) return tooLong
-    const fixed = applyRules(operation, deps.config.safeCommands)
+    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands)
     if (fixed) return fixed
     onReview?.("approval")
     const { method } = deps.config
