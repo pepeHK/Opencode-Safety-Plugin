@@ -37,7 +37,7 @@ export function applyRules(
     if (hit) return { effect: "deny", reason: `固定規則: ${hit.reason}`, source: "rule" }
   }
   // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
-  if (needsAsk(askCommands, operation.content, operation.segments))
+  if (needsAsk(askCommands, operation.content, operation.segments, operation.shell ?? "posix"))
     return { effect: "ask", reason: "固定規則: 人の確認が必要な操作（askCommands）", source: "rule" }
   return operation.complete && operation.shell && isSafeShell(operation.content, operation.shell, safeCommands)
     ? allow

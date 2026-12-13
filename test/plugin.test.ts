@@ -262,3 +262,20 @@ test("askCommands: 承認があっても人に確認し、理由を伝える", a
   assert.match(asked.message ?? "", /^安全審査で要確認: 固定規則: 人の確認が必要な操作（askCommands）/)
   assert.equal(loaded.calls(), 0)
 })
+
+test("askCommands: 権限設定が allow でも人に確認する", async () => {
+  const loaded = await load({ model, audit: false, askCommands: ["git commit *"] }, { probabilities: { approved: 0.99 } })
+  assert.equal((await loaded.evaluate("git commit -m x", "allow", "shell", { agent: "build" })).effect, "ask")
+})
+
+test("agents: ほかの項目の設定に誤りがあっても、対象外のエージェントの判定は変えない", async () => {
+  const loaded = await load({ model, agents: ["build"], askCommands: [" "] })
+  assert.equal((await loaded.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "allow")
+  assert.equal((await loaded.evaluate("echo x > a.txt", "ask", "shell", { agent: "plan" })).effect, "ask")
+  const asked = await loaded.evaluate("make", "allow", "shell", { agent: "build" })
+  assert.equal(asked.effect, "ask")
+  assert.match(asked.message ?? "", /設定の誤り/)
+  // agents 自体が誤っていれば、すべてを確認に回す。
+  const broken = await load({ model, agents: [] })
+  assert.equal((await broken.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "ask")
+})

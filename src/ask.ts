@@ -3,23 +3,25 @@
  * （関係のないコマンドが確認になることはあっても、一致すべきものを許可しない）。
  */
 
+export type Dialect = "posix" | "powershell"
+
 /** 区切りとみなす記号。引用符の中も区切る（確認が増えるだけで、見落としは減る）。 */
 const SEPARATORS = /\r?\n|;|&&|\|\||\||&|\$\(|`|\(|\)|\{|\}/
 
 /** 先頭に付いても、実行するコマンドが変わらない包み。値は、続く引数を1つ取るオプション。 */
-const WRAPPERS: Readonly<Record<string, readonly string[]>> = {
-  env: ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
-  command: [],
-  builtin: [],
-  exec: ["-a"],
-  nohup: [],
-  time: ["-f", "--format", "-o", "--output"],
-  nice: ["-n", "--adjustment"],
-  timeout: ["-s", "--signal", "-k", "--kill-after"],
-  sudo: ["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir"],
-  doas: ["-u", "-C"],
-  xargs: ["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"],
-}
+const WRAPPERS = new Map<string, readonly string[]>([
+  ["env", ["-u", "--unset", "-C", "--chdir"]],
+  ["command", []],
+  ["builtin", []],
+  ["exec", ["-a"]],
+  ["nohup", []],
+  ["time", ["-f", "--format", "-o", "--output"]],
+  ["nice", ["-n", "--adjustment"]],
+  ["timeout", ["-s", "--signal", "-k", "--kill-after"]],
+  ["sudo", ["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir"]],
+  ["doas", ["-u", "-C"]],
+  ["xargs", ["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"]],
+])
 
 /** サブコマンドの前に置ける、引数を1つ取るgitのオプション。 */
 const GIT_OPTIONS_WITH_VALUE = new Set([
@@ -38,26 +40,86 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 const DURATION = /^\d+(\.\d+)?[smhd]?$/
 
-const basename = (word: string) => word.slice(word.lastIndexOf("/") + 1)
+/** パスと拡張子 .exe を除いた、小文字の実行ファイル名。 */
+const programName = (word: string) =>
+  word
+    .slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1)
+    .replace(/\.exe$/i, "")
+    .toLowerCase()
 
-/** 引用符とエスケープを外し、包みとgitの前置きのオプションを除いた形にする。 */
-export function canonicalCommand(piece: string): string {
-  const words = piece.replace(/["'\\]/g, "").trim().split(/\s+/).filter(Boolean)
+/**
+ * 引用符とエスケープを解釈して引数に分ける。空の引数（`""`）も残す。
+ * 閉じていない引用符は、末尾まで続くものとして扱う。
+ */
+export function splitWords(text: string, dialect: Dialect = "posix"): string[] {
+  const escape = dialect === "powershell" ? "`" : "\\"
+  const words: string[] = []
+  let current = ""
+  let started = false
   let i = 0
-  for (let changed = true; changed && i < words.length; ) {
-    changed = false
-    while (i < words.length && ASSIGNMENT.test(words[i] ?? "")) {
+  while (i < text.length) {
+    const char = text[i] ?? ""
+    if (/\s/.test(char)) {
+      if (started) words.push(current)
+      current = ""
+      started = false
       i++
-      changed = true
+    } else if (char === "'") {
+      const end = text.indexOf("'", i + 1)
+      const stop = end < 0 ? text.length : end
+      current += text.slice(i + 1, stop)
+      started = true
+      i = stop + 1
+    } else if (char === '"') {
+      started = true
+      i++
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === escape && i + 1 < text.length) {
+          current += text[i + 1]
+          i += 2
+        } else current += text[i++]
+      }
+      i++
+    } else if (char === escape && i + 1 < text.length) {
+      current += text[i + 1]
+      started = true
+      i += 2
+    } else {
+      current += char
+      started = true
+      i++
     }
-    const wrapper = WRAPPERS[basename(words[i] ?? "").toLowerCase()]
-    if (wrapper === undefined) break
-    const name = basename(words[i] ?? "").toLowerCase()
+  }
+  if (started) words.push(current)
+  return words
+}
+
+/** `env -S` の値。別の引数で渡す形と、続けて書く形の両方を読む。 */
+function splitStringValue(word: string, next: string | undefined): { value: string; used: number } | undefined {
+  if (word === "-S" || word === "--split-string") return next === undefined ? undefined : { value: next, used: 2 }
+  if (word.startsWith("--split-string=")) return { value: word.slice("--split-string=".length), used: 1 }
+  if (/^-S./.test(word)) return { value: word.slice(2), used: 1 }
+  return undefined
+}
+
+/** 先頭の変数の代入、包み、実行ファイルのパス、gitのサブコマンドの前のオプションを除いた形にする。 */
+export function canonicalCommand(piece: string, dialect: Dialect = "posix"): string {
+  const words = splitWords(piece, dialect)
+  let i = 0
+  // 包みが入れ子でも、引数の数より多くは回らない。
+  for (let guard = 0; guard <= words.length && i < words.length; guard++) {
+    while (i < words.length && ASSIGNMENT.test(words[i] ?? "")) i++
+    const name = programName(words[i] ?? "")
+    const options = WRAPPERS.get(name)
+    if (options === undefined) break
     i++
-    changed = true
     while (i < words.length) {
       const word = words[i] ?? ""
-      if (wrapper.includes(word)) i += 2
+      const split = name === "env" ? splitStringValue(word, words[i + 1]) : undefined
+      if (split) {
+        // env は、この値を分けて実行するコマンドの先頭に置く。
+        words.splice(i, split.used, ...splitWords(split.value, dialect))
+      } else if (options.includes(word)) i += 2
       else if (word.startsWith("-") || (name === "env" && ASSIGNMENT.test(word))) i++
       else break
     }
@@ -66,27 +128,24 @@ export function canonicalCommand(piece: string): string {
   }
   const rest = words.slice(i)
   if (rest.length === 0) return ""
-  rest[0] = basename(rest[0] ?? "")
-  if (rest[0].toLowerCase() === "git") {
+  rest[0] = programName(rest[0] ?? "")
+  if (rest[0] === "git") {
     let j = 1
-    while (j < rest.length && (rest[j] ?? "").startsWith("-")) {
-      const word = rest[j] ?? ""
-      j += GIT_OPTIONS_WITH_VALUE.has(word) ? 2 : 1
-    }
+    while (j < rest.length && (rest[j] ?? "").startsWith("-")) j += GIT_OPTIONS_WITH_VALUE.has(rest[j] ?? "") ? 2 : 1
     rest.splice(1, j - 1)
   }
   return rest.join(" ")
 }
 
 /** 照合する候補。全体、各断片、記号で分けた部分と、それぞれの正規化した形。 */
-export function commandCandidates(content: string, segments: readonly string[]): string[] {
+export function commandCandidates(content: string, segments: readonly string[], dialect: Dialect = "posix"): string[] {
   const candidates = new Set<string>()
   for (const source of [content, ...segments]) {
     for (const piece of [source, ...source.split(SEPARATORS)]) {
       const trimmed = piece.trim()
       if (trimmed === "") continue
       candidates.add(trimmed)
-      const canonical = canonicalCommand(trimmed)
+      const canonical = canonicalCommand(trimmed, dialect)
       if (canonical !== "") candidates.add(canonical)
     }
   }
@@ -95,7 +154,7 @@ export function commandCandidates(content: string, segments: readonly string[]):
 
 /**
  * `*` は任意の文字列、`?` は任意の1文字。計算量が入力とパターンの長さの積に収まる照合
- * （正規表現の後戻りで止まらないようにする）。
+ * （正規表現の後戻りで止まらないようにする）。入力側の `*` と `?` は普通の文字として扱う。
  */
 export function globMatch(text: string, pattern: string): boolean {
   let t = 0
@@ -103,12 +162,12 @@ export function globMatch(text: string, pattern: string): boolean {
   let star = -1
   let mark = 0
   while (t < text.length) {
-    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
-      t++
-      p++
-    } else if (p < pattern.length && pattern[p] === "*") {
+    if (p < pattern.length && pattern[p] === "*") {
       star = p++
       mark = t
+    } else if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      t++
+      p++
     } else if (star !== -1) {
       p = star + 1
       t = ++mark
@@ -134,7 +193,12 @@ export function matchesCommand(patterns: readonly string[], command: string): bo
 }
 
 /** 候補のどれかが askCommands に一致するか。 */
-export function needsAsk(askCommands: readonly string[], content: string, segments: readonly string[]): boolean {
+export function needsAsk(
+  askCommands: readonly string[],
+  content: string,
+  segments: readonly string[],
+  dialect: Dialect = "posix",
+): boolean {
   if (askCommands.length === 0) return false
-  return commandCandidates(content, segments).some((candidate) => matchesCommand(askCommands, candidate))
+  return commandCandidates(content, segments, dialect).some((candidate) => matchesCommand(askCommands, candidate))
 }

@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { Audit, auditPath } from "../src/audit.ts"
 import { ShellCalls } from "../src/calls.ts"
-import { canonicalCommand, globMatch, matchesCommand } from "../src/ask.ts"
+import { canonicalCommand, globMatch, matchesCommand, splitWords } from "../src/ask.ts"
 import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, parseConfig } from "../src/config.ts"
 import { buildEvidence, decodeCommands, MAX_COMMAND, MAX_PARTS, readUserMessages } from "../src/context.ts"
 import { askModel, type DecisionApi } from "../src/decision.ts"
@@ -713,9 +713,26 @@ test("askCommands: 包みや前置きのオプション、引用符でもすり�
     "echo `git commit -m x`",
     "true && git commit -m x || false",
     "(cd sub; git commit -m x)",
+    'git -C "my dir" commit -m x',
+    "git -C '' commit -m x",
+    'git -C "a;b" commit -m x',
+    'env -S "git commit -m x"',
+    "env --split-string='git commit' -m x",
+    "env -S'git commit' -m x",
+    "env -S '-S git commit -m x'",
   ]
-  for (const command of commands) assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  for (const command of commands)
+    assert.equal(applyRules(shell(command, { shell: "posix" }), [], ask)?.effect, "ask", command)
   assert.equal(canonicalCommand("sudo -u me env A=1 /usr/bin/git -C x commit -m y"), "git commit -m y")
+  // PowerShell では、Windowsのパスと .exe を外して照合する。
+  for (const command of ["git.exe commit -m x", "C:\\Git\\bin\\git.exe commit -m x", "& 'C:\\Program Files\\Git\\cmd\\git.exe' commit -m x"])
+    assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  assert.equal(applyRules(shell("git.exe commit -m x", { shell: "posix" }), [], ask)?.effect, "ask")
+  assert.deepEqual(splitWords(`a "b c" '' d\\ e "f\\"g"`), ["a", "b c", "", "d e", 'f"g'])
+  assert.deepEqual(splitWords("a `\"b", "powershell"), ["a", '"b'])
+  // 包みの検索は、組み込みのプロパティ名で例外にならない。
+  for (const command of ["constructor x", "toString x", "__proto__ x"])
+    assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
   for (const command of ["git status", "git log --grep commit", "echo git commit", "gitk commit"])
     assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
 })
@@ -725,6 +742,12 @@ test("askCommands: ワイルドカードが多くても照合は止まらない"
   assert.ok(!globMatch("a".repeat(20_000), "*a*a*a*a*a*a*a*a*a*a*a*a*b"))
   assert.ok(!matchesCommand(["*a*a*a*a*a*a*a*a*a*a*b *"], "a ".repeat(5_000)))
   assert.ok(performance.now() - started < 2_000)
+})
+
+test("askCommands: パターンの * は、入力の * にも一致する", () => {
+  assert.ok(globMatch("a*xb", "a*b"))
+  assert.ok(globMatch("a?b", "a?b"))
+  assert.ok(matchesCommand(["git commit *"], "git commit -m '*'"))
 })
 
 test("askCommands: 断片のどれかが一致すれば、安全な操作より先に確認にする", () => {

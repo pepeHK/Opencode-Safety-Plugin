@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { randomUUID } from "node:crypto"
 import { Audit, auditPath } from "./audit.ts"
 import { ShellCalls } from "./calls.ts"
-import { DEFAULT_ACTIONS, matchesAction, parseConfig } from "./config.ts"
+import { DEFAULT_ACTIONS, matchesAction, parseAgents, parseConfig } from "./config.ts"
 import type { DecisionApi } from "./decision.ts"
 import { redact } from "./redact.ts"
 import { combine, describe, explain, failure, message, review, STAGE_LABELS, type ReviewDeps } from "./review.ts"
@@ -35,7 +35,7 @@ const plugin: Plugin.Plugin = {
   async setup(ctx) {
     const parsed = parseConfig(ctx.options)
     const actions = parsed.ok ? parsed.config.actions : DEFAULT_ACTIONS
-    const agents = parsed.ok ? parsed.config.agents : undefined
+    const agents = parsed.ok ? parsed.config.agents : parseAgents(ctx.options)
     const isTarget = (event: { action: string; resources?: readonly string[]; agent?: string }) =>
       // 一覧にないエージェント（分からないときも）の操作は、OpenCodeの判定のままにする。
       (agents === undefined || (typeof event.agent === "string" && agents.includes(event.agent))) &&
