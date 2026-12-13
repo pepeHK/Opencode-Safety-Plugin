@@ -1,4 +1,4 @@
-import { matchesCommand } from "./config.ts"
+import { needsAsk } from "./ask.ts"
 import { isSafeMcp } from "./safe/mcp.ts"
 import { isSafeShell } from "./safe/shell.ts"
 import type { Operation, Verdict } from "./types.ts"
@@ -37,8 +37,7 @@ export function applyRules(
     if (hit) return { effect: "deny", reason: `固定規則: ${hit.reason}`, source: "rule" }
   }
   // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
-  const parts = [operation.content, ...operation.segments]
-  if (askCommands.length > 0 && parts.some((part) => matchesCommand(askCommands, part)))
+  if (needsAsk(askCommands, operation.content, operation.segments))
     return { effect: "ask", reason: "固定規則: 人の確認が必要な操作（askCommands）", source: "rule" }
   return operation.complete && operation.shell && isSafeShell(operation.content, operation.shell, safeCommands)
     ? allow

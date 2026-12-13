@@ -6,7 +6,8 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { Audit, auditPath } from "../src/audit.ts"
 import { ShellCalls } from "../src/calls.ts"
-import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, matchesCommand, parseConfig } from "../src/config.ts"
+import { canonicalCommand, globMatch, matchesCommand } from "../src/ask.ts"
+import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, parseConfig } from "../src/config.ts"
 import { buildEvidence, decodeCommands, MAX_COMMAND, MAX_PARTS, readUserMessages } from "../src/context.ts"
 import { askModel, type DecisionApi } from "../src/decision.ts"
 import {
@@ -670,6 +671,7 @@ test("設定: askCommands と agents を検証する", () => {
     { agents: [] },
     { agents: "build" },
     { agents: [""] },
+    { agents: ["  "] },
   ])
     assert.equal(parseConfig({ model: "p/m", ...options }).ok, false, JSON.stringify(options))
 })
@@ -685,6 +687,44 @@ test("askCommands: OpenCodeと同じ書き方で照合する", () => {
   // 正規表現の記号は文字として扱う。
   assert.ok(!matchesCommand(["a.b"], "axb"))
   assert.ok(matchesCommand(["a.b (x) *"], "a.b (x) y"))
+  // ? は任意の1文字。
+  assert.ok(matchesCommand(["git c?mmit *"], "git commit -m x"))
+  assert.ok(!matchesCommand(["git c?mmit *"], "git cmmit -m x"))
+})
+
+test("askCommands: 包みや前置きのオプション、引用符でもすり抜けない", () => {
+  const ask = ["git commit *"]
+  const commands = [
+    "env X=1 git commit -m x",
+    "env -i PATH=/bin git commit -m x",
+    "command git commit -m x",
+    "git -C ../repo commit -m x",
+    "git -c user.name=a --no-pager commit -m x",
+    "git 'commit' -m x",
+    '"git" commit -m x',
+    "g\\it commit -m x",
+    "/usr/bin/git commit -m x",
+    "sudo -u me git commit -m x",
+    "timeout -s KILL 5 git commit -m x",
+    "nice -n 5 nohup git commit -m x",
+    "X=1 Y=2 git commit -m x",
+    "echo a\ngit commit -m x",
+    "echo $(git commit -m x)",
+    "echo `git commit -m x`",
+    "true && git commit -m x || false",
+    "(cd sub; git commit -m x)",
+  ]
+  for (const command of commands) assert.equal(applyRules(shell(command), [], ask)?.effect, "ask", command)
+  assert.equal(canonicalCommand("sudo -u me env A=1 /usr/bin/git -C x commit -m y"), "git commit -m y")
+  for (const command of ["git status", "git log --grep commit", "echo git commit", "gitk commit"])
+    assert.notEqual(applyRules(shell(command), [], ask)?.effect, "ask", command)
+})
+
+test("askCommands: ワイルドカードが多くても照合は止まらない", () => {
+  const started = performance.now()
+  assert.ok(!globMatch("a".repeat(20_000), "*a*a*a*a*a*a*a*a*a*a*a*a*b"))
+  assert.ok(!matchesCommand(["*a*a*a*a*a*a*a*a*a*a*b *"], "a ".repeat(5_000)))
+  assert.ok(performance.now() - started < 2_000)
 })
 
 test("askCommands: 断片のどれかが一致すれば、安全な操作より先に確認にする", () => {

@@ -138,7 +138,7 @@ export function parseConfig(options: unknown): ConfigResult {
     return fail("askCommands は空でない文字列の配列です")
   if (
     agents !== undefined &&
-    (!Array.isArray(agents) || agents.length === 0 || !agents.every((item) => typeof item === "string" && item !== ""))
+    (!Array.isArray(agents) || agents.length === 0 || !agents.every((item) => typeof item === "string" && item.trim() !== ""))
   )
     return fail("agents は空でない文字列の配列です")
   if (onRisk !== "deny" && onRisk !== "ask") return fail("onRisk は deny か ask です")
@@ -184,24 +184,6 @@ export function parseConfig(options: unknown): ConfigResult {
       auditCommands: options.auditCommands === true,
     },
   }
-}
-
-/**
- * askCommands の照合。OpenCodeの権限規則と同じ書き方で、`*` は空白を含む任意の文字列、
- * 末尾の ` *` は引数なしにも一致する。空白の数の違いと大文字・小文字は区別しない（確認に倒す）。
- */
-export function matchesCommand(patterns: readonly string[], command: string): boolean {
-  const text = command.trim().replace(/\s+/g, " ")
-  return patterns.some((raw) => {
-    const pattern = raw.trim().replace(/\s+/g, " ")
-    const optionalTail = pattern.endsWith(" *")
-    const body = optionalTail ? pattern.slice(0, -2) : pattern
-    const source = body
-      .split("*")
-      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-      .join("[\\s\\S]*")
-    return new RegExp(`^${source}${optionalTail ? "(?: [\\s\\S]*)?" : ""}$`, "i").test(text)
-  })
 }
 
 /** `*` だけを特別扱いする、全体一致の照合。 */

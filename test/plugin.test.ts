@@ -247,6 +247,9 @@ test("agents: 一覧にないエージェントの操作には手を付けない
   assert.equal(loaded.calls(), 0)
   assert.equal((await loaded.evaluate("git push --force", "ask", "shell", { agent: "build" })).effect, "deny")
   assert.ok(loaded.calls() > 0)
+  // 名前は大文字・小文字も含めて完全一致。違う名前や文字列以外も手を付けない。
+  for (const agent of ["Build", "general", 123, null])
+    assert.equal((await loaded.evaluate("echo x > a.txt", "ask", "shell", { agent })).effect, "ask", String(agent))
   // 未指定なら、すべてのエージェントを審査する。
   const all = await load({ model, audit: false })
   assert.equal((await all.evaluate("make", "ask", "shell", { agent: "plan" })).effect, "allow")
