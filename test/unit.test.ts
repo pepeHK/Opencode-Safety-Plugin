@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { Audit, auditPath } from "../src/audit.ts"
 import { ShellCalls } from "../src/calls.ts"
-import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, parseConfig } from "../src/config.ts"
+import { DEFAULT_ACTIONS, DEFAULT_THRESHOLDS, matchesAction, matchesCommand, parseConfig } from "../src/config.ts"
 import { buildEvidence, decodeCommands, MAX_COMMAND, MAX_PARTS, readUserMessages } from "../src/context.ts"
 import { askModel, type DecisionApi } from "../src/decision.ts"
 import {
@@ -60,6 +60,8 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     actions: DEFAULT_ACTIONS,
     onRisk: "deny",
     safeCommands: [],
+    askCommands: [],
+    agents: undefined,
     resolveAsk: false,
     audit: false,
     auditCommands: false,
@@ -653,4 +655,62 @@ test("監査: 既定ではコマンド本文を残さない", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test("設定: askCommands と agents を検証する", () => {
+  const good = parseConfig({ model: "p/m", askCommands: ["git commit *"], agents: ["build"] })
+  assert.ok(good.ok)
+  assert.deepEqual([good.config.askCommands, good.config.agents], [["git commit *"], ["build"]])
+  const defaults = parseConfig({ model: "p/m" })
+  assert.ok(defaults.ok)
+  assert.deepEqual([defaults.config.askCommands, defaults.config.agents], [[], undefined])
+  for (const options of [
+    { askCommands: "git commit *" },
+    { askCommands: [" "] },
+    { agents: [] },
+    { agents: "build" },
+    { agents: [""] },
+  ])
+    assert.equal(parseConfig({ model: "p/m", ...options }).ok, false, JSON.stringify(options))
+})
+
+test("askCommands: OpenCodeと同じ書き方で照合する", () => {
+  const patterns = ["git commit *", "gh pr create *", "claude *"]
+  for (const command of ["git commit -m x", "git commit", "git  commit   -am 'a b'", "GIT COMMIT -m x", "gh pr create --fill", "claude -p hi"])
+    assert.ok(matchesCommand(patterns, command), command)
+  for (const command of ["git commits", "git status", "echo git commit", "gh pr view 1", "claudex"])
+    assert.ok(!matchesCommand(patterns, command), command)
+  assert.ok(matchesCommand(["git -C * commit *"], "git -C ../repo commit -m x"))
+  assert.ok(matchesCommand(["*"], "anything"))
+  // 正規表現の記号は文字として扱う。
+  assert.ok(!matchesCommand(["a.b"], "axb"))
+  assert.ok(matchesCommand(["a.b (x) *"], "a.b (x) y"))
+})
+
+test("askCommands: 断片のどれかが一致すれば、安全な操作より先に確認にする", () => {
+  const ask = ["git commit *"]
+  assert.equal(applyRules(shell('git commit -m "x"'))?.effect, "allow")
+  const asked = applyRules(shell('git commit -m "x"'), [], ask)
+  assert.equal(asked?.effect, "ask")
+  assert.match(asked?.reason ?? "", /askCommands/)
+  const compound = shell("git add -A && git commit -m x", { segments: ["git add -A", "git commit -m x"] })
+  assert.equal(applyRules(compound, [], ask)?.effect, "ask")
+  // 拒否の固定規則は、確認より優先する。
+  assert.equal(applyRules(shell("rm -rf /", { segments: ["rm -rf /"] }), [], ["rm *"])?.effect, "deny")
+  // 一致しなければ従来どおり。
+  assert.equal(applyRules(shell("git status"), [], ask)?.effect, "allow")
+  // 全文が分からなくても、分かっている断片で確認にする。
+  assert.equal(applyRules(shell("git commit -m x", { complete: false }), [], ask)?.effect, "ask")
+})
+
+test("askCommands: 承認があってもモデルに任せない", async () => {
+  let calls = 0
+  const counting: DecisionApi = async (...args) => {
+    calls++
+    return answering({ [APPROVAL]: 0.99 })(...args)
+  }
+  const base = deps(counting)
+  const verdict = await review({ ...base, config: { ...base.config, askCommands: ["git commit *"] } }, "s", shell("git commit --amend"))
+  assert.equal(verdict.effect, "ask")
+  assert.equal(calls, 0)
 })

@@ -35,7 +35,10 @@ const plugin: Plugin.Plugin = {
   async setup(ctx) {
     const parsed = parseConfig(ctx.options)
     const actions = parsed.ok ? parsed.config.actions : DEFAULT_ACTIONS
-    const isTarget = (event: { action: string; resources?: readonly string[] }) =>
+    const agents = parsed.ok ? parsed.config.agents : undefined
+    const isTarget = (event: { action: string; resources?: readonly string[]; agent?: string }) =>
+      // 一覧にないエージェント（分からないときも）の操作は、OpenCodeの判定のままにする。
+      (agents === undefined || (typeof event.agent === "string" && agents.includes(event.agent))) &&
       matchesAction(actions, event.action) &&
       // 通常の編集は審査しない。
       (event.action !== "edit" || (event.resources ?? []).some(isProtectedPath))

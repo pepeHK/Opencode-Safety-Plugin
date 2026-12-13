@@ -1,3 +1,4 @@
+import { matchesCommand } from "./config.ts"
 import { isSafeMcp } from "./safe/mcp.ts"
 import { isSafeShell } from "./safe/shell.ts"
 import type { Operation, Verdict } from "./types.ts"
@@ -22,7 +23,11 @@ const FORBIDDEN: readonly { readonly pattern: RegExp; readonly reason: string }[
 ]
 
 /** モデルを通さずに決められる操作だけ、判定を返す。 */
-export function applyRules(operation: Operation, safeCommands: readonly string[] = []): Verdict | undefined {
+export function applyRules(
+  operation: Operation,
+  safeCommands: readonly string[] = [],
+  askCommands: readonly string[] = [],
+): Verdict | undefined {
   const allow: Verdict = { effect: "allow", reason: "固定規則: 登録済みの操作", source: "rule" }
   if (operation.action !== "shell")
     return operation.complete && isSafeMcp(operation.action, operation.content, safeCommands) ? allow : undefined
@@ -31,6 +36,10 @@ export function applyRules(operation: Operation, safeCommands: readonly string[]
     const hit = FORBIDDEN.find((rule) => rule.pattern.test(segment.trim()))
     if (hit) return { effect: "deny", reason: `固定規則: ${hit.reason}`, source: "rule" }
   }
+  // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
+  const parts = [operation.content, ...operation.segments]
+  if (askCommands.length > 0 && parts.some((part) => matchesCommand(askCommands, part)))
+    return { effect: "ask", reason: "固定規則: 人の確認が必要な操作（askCommands）", source: "rule" }
   return operation.complete && operation.shell && isSafeShell(operation.content, operation.shell, safeCommands)
     ? allow
     : undefined

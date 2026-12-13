@@ -26,6 +26,10 @@ export interface Config {
   readonly actions: readonly string[]
   /** モデルを通さずに許可する、個別に登録したコマンド（全体が一致するもの）。 */
   readonly safeCommands: readonly string[]
+  /** モデルを通さずに人へ確認するシェルのコマンド。断片ごとに照合する。 */
+  readonly askCommands: readonly string[]
+  /** 審査するエージェント。未指定ならすべて。一覧にないエージェントの操作には手を付けない。 */
+  readonly agents: readonly string[] | undefined
   /** 危険で承認のない操作をどうするか。ask にすると人に確認する。 */
   readonly onRisk: "deny" | "ask"
   /** 権限設定が ask の操作も、人に確認せずモデルに判断させるか。 */
@@ -90,6 +94,8 @@ const KEYS = new Set([
   "actions",
   "onRisk",
   "safeCommands",
+  "askCommands",
+  "agents",
   "resolveAsk",
   "audit",
   "auditCommands",
@@ -112,6 +118,8 @@ export function parseConfig(options: unknown): ConfigResult {
     timeoutMs,
     onRisk = "deny",
     safeCommands = [],
+    askCommands = [],
+    agents,
     thresholds = {},
     actions = DEFAULT_ACTIONS,
   } = options
@@ -126,6 +134,13 @@ export function parseConfig(options: unknown): ConfigResult {
   if (mode !== "enforce" && mode !== "observe") return fail("mode は enforce か observe です")
   if (!Array.isArray(safeCommands) || !safeCommands.every((item) => typeof item === "string" && item.trim() !== ""))
     return fail("safeCommands は空でない文字列の配列です")
+  if (!Array.isArray(askCommands) || !askCommands.every((item) => typeof item === "string" && item.trim() !== ""))
+    return fail("askCommands は空でない文字列の配列です")
+  if (
+    agents !== undefined &&
+    (!Array.isArray(agents) || agents.length === 0 || !agents.every((item) => typeof item === "string" && item !== ""))
+  )
+    return fail("agents は空でない文字列の配列です")
   if (onRisk !== "deny" && onRisk !== "ask") return fail("onRisk は deny か ask です")
   if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !(timeoutMs >= 500 && timeoutMs <= 60_000)))
     return fail("timeoutMs は 500〜60000 です")
@@ -162,11 +177,31 @@ export function parseConfig(options: unknown): ConfigResult {
       actions: actions as string[],
       onRisk,
       safeCommands: safeCommands as string[],
+      askCommands: askCommands as string[],
+      agents: agents as string[] | undefined,
       resolveAsk: options.resolveAsk !== false,
       audit: options.audit !== false,
       auditCommands: options.auditCommands === true,
     },
   }
+}
+
+/**
+ * askCommands の照合。OpenCodeの権限規則と同じ書き方で、`*` は空白を含む任意の文字列、
+ * 末尾の ` *` は引数なしにも一致する。空白の数の違いと大文字・小文字は区別しない（確認に倒す）。
+ */
+export function matchesCommand(patterns: readonly string[], command: string): boolean {
+  const text = command.trim().replace(/\s+/g, " ")
+  return patterns.some((raw) => {
+    const pattern = raw.trim().replace(/\s+/g, " ")
+    const optionalTail = pattern.endsWith(" *")
+    const body = optionalTail ? pattern.slice(0, -2) : pattern
+    const source = body
+      .split("*")
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[\\s\\S]*")
+    return new RegExp(`^${source}${optionalTail ? "(?: [\\s\\S]*)?" : ""}$`, "i").test(text)
+  })
 }
 
 /** `*` だけを特別扱いする、全体一致の照合。 */
