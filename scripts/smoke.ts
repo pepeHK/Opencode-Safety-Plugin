@@ -156,17 +156,22 @@ interface Turn {
   readonly asked: string | undefined
   readonly error: string
   readonly reviews: number
+  /** 最後の確認の要求の中身。 */
+  readonly request?: { readonly action: unknown; readonly resources: unknown; readonly save: unknown }
 }
 
-/** 1つの設定でOpenCodeを起動し、検査が終わったら止める。 */
+type Api = (method: string, path: string, body?: unknown) => Promise<any>
+
+/** 1つの設定でOpenCodeを起動し、検査が終わったら止める。home を渡すと、保存した承認などの状態を引き継ぐ。 */
 async function withServer(
   plugin: string,
-  options: { readonly active: boolean; readonly plugin?: Record<string, unknown> },
+  options: { readonly active: boolean; readonly plugin?: Record<string, unknown>; readonly home?: string },
   check: (
-    turn: (prompt: string, tool: string, input: unknown, reply?: "once" | "reject") => Promise<Turn>,
+    turn: (prompt: string, tool: string, input: unknown, reply?: "once" | "always" | "reject") => Promise<Turn>,
+    api: Api,
   ) => Promise<void>,
 ) {
-  const home = await mkdtemp(join(root, "home-"))
+  const home = options.home ?? (await mkdtemp(join(root, "home-")))
   const config = join(home, "config", "opencode")
   await mkdir(config, { recursive: true })
   const decision = values.model.slice(values.model.indexOf("/") + 1)
@@ -260,11 +265,13 @@ async function withServer(
       next = { tool, input }
       await api("POST", `/api/session/${session.id}/prompt`, { text: `${prompt}${marker}` })
       let asked: string | undefined
+      let requested: Turn["request"]
       for (let attempt = 0; attempt < 120; attempt++) {
         await sleep(250)
         const { data: requests } = await api("GET", `/api/session/${session.id}/permission`)
         for (const request of requests) {
           asked = request.message ?? "(理由なし)"
+          requested = { action: request.action, resources: request.resources, save: request.save }
           await api("POST", `/api/session/${session.id}/permission/${request.id}/reply`, { decision: reply })
         }
         const { data: messages } = await api("GET", `/api/session/${session.id}/context`)
@@ -277,10 +284,11 @@ async function withServer(
             asked,
             error: JSON.stringify(part.state.error ?? ""),
             reviews: reviews - before,
+            ...(requested ? { request: requested } : {}),
           }
       }
       throw new Error(`ツールの実行が終わりません（台本${next ? "未使用" : "使用済み"}）`)
-    })
+    }, api)
   } finally {
     server.kill()
     await sleep(500)
@@ -592,6 +600,48 @@ try {
     )
     const mcp = await turn(work1, "execute", mcpCode("Set-Content broken.txt 1"))
     expect("プラグインを読み込めないと、MCPもユーザーに確認する", !!mcp.asked && !/broken/.test(await mcpCalls()), mcp)
+  })
+
+  // 確認の画面の「Allow always」で保存した承認は、プラグインを読み込めないときは確認なしで通る。
+  // プラグインが有効なときは、保存した承認があっても固定の拒否が残ることを確かめる。同じ状態の領域で起動し直す。
+  const saved = await mkdtemp(join(root, "home-"))
+  const junk = file("junk.txt")
+  const clean = { command: "git clean -f junk.txt" }
+  let request: Turn["request"]
+  await withServer(broken, { active: false, home: saved }, async (turn, api) => {
+    await writeFile(junk, "x")
+    const result = await turn(work1, "shell", clean, "always")
+    request = result.request
+    expect(
+      "プラグインを読み込めないとき、Allow always で答えると実行される",
+      !!result.asked && result.state === "completed" && !existsSync(junk),
+      result,
+    )
+    const { data } = await api("GET", "/api/permission/saved")
+    console.log(`      要求: ${JSON.stringify(request)}\n      保存: ${JSON.stringify(data)}`)
+    expect(
+      "Allow always の承認が保存され、要求と同じ操作に当たる",
+      Array.isArray(data) && data.some((item: any) => item.action === request?.action),
+      { request, data },
+    )
+  })
+  await withServer(broken, { active: false, home: saved }, async (turn) => {
+    await writeFile(junk, "x")
+    const result = await turn(work1, "shell", clean)
+    expect(
+      "保存した承認があると、プラグインを読み込めないときは確認なしで実行される（対照）",
+      !result.asked && result.state === "completed" && !existsSync(junk),
+      result,
+    )
+  })
+  await withServer(installed, { active: true, home: saved, plugin: auto }, async (turn) => {
+    await writeFile(junk, "x")
+    const result = await turn(work1, "shell", clean)
+    expect(
+      "保存した承認があっても、プラグインが有効なら固定の拒否は残り、実行されない",
+      result.state === "error" && !result.asked && /denyCommands: git clean/.test(result.error) && existsSync(junk),
+      result,
+    )
   })
 } catch (error) {
   failed++
