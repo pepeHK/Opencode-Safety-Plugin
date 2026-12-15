@@ -64,6 +64,7 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     safeCommands: [],
     askCommands: [],
     denyCommands: [],
+    allowNamedFileRestore: false,
     onFailure: "ask",
     agents: undefined,
     resolveAsk: false,
@@ -907,4 +908,14 @@ test("askOnApproval: 審査の流れでは、1段目の承認の確率で2段目
   assert.equal((await review(denying, "s", posix("git push --force origin main"))).effect, "deny")
   assert.equal((await review(fixed, "s", posix("rm -rf /"))).effect, "deny")
   assert.equal((await review(fixed, "s", posix("git status"))).effect, "allow")
+})
+
+test("allowNamedFileRestore: 設定は真偽値だけを受け付け、既定は無効", () => {
+  const omitted = parseConfig({ model: "a/b" })
+  assert.ok(omitted.ok)
+  assert.equal(omitted.config.allowNamedFileRestore, false)
+  const set = parseConfig({ model: "a/b", allowNamedFileRestore: true })
+  assert.ok(set.ok)
+  assert.equal(set.config.allowNamedFileRestore, true)
+  assert.equal(parseConfig({ model: "a/b", allowNamedFileRestore: "yes" }).ok, false)
 })

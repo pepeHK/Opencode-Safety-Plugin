@@ -129,7 +129,9 @@ export async function review(
   try {
     // 極端に長いものは、解析にも時間をかけない。
     if (operation.content.length > MAX_COMMAND * MAX_PARTS) return tooLong
-    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands)
+    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands, {
+      allowNamedFileRestore: deps.config.allowNamedFileRestore,
+    })
     // 審査の失敗を拒否にする設定では、全文の分からない操作は、固定の拒否のほかは確認にも許可にもせず、
     // モデルにも尋ねない（許可されても実行しないため）。
     if (!operation.complete && deps.config.onFailure === "deny" && fixed?.effect !== "deny")

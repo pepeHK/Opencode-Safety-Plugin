@@ -369,3 +369,88 @@ test("denyCommands: 安全な操作の一覧と askCommands より先に拒否�
   // システムの削除などの固定規則は、denyCommands より先に当たる。
   assert.match(applyRules(shell("rm -rf /"), [], [], RULES)?.reason ?? "", /システムまたはホーム全体の削除/)
 })
+
+/** allowNamedFileRestore を有効にしたときの照合。 */
+const deniedNamed = (segments: string | readonly string[], rules: readonly string[] = RULES) => {
+  const list = typeof segments === "string" ? [segments] : segments
+  return deniedCommand(rules, list.join(" && "), list, "posix", { allowNamedFileRestore: true })
+}
+
+test("allowNamedFileRestore: 拡張子のあるファイルを名指しした git restore だけを、固定の拒否から外す", () => {
+  for (const command of [
+    "git restore README.md",
+    "git restore -- a.txt docs/b.md",
+    "git -C repo restore a.md",
+    'git restore "a.md"',
+    "git restore .github/workflows/ci.yml",
+  ])
+    assert.equal(deniedNamed(command), undefined, command)
+  // 設定がなければ、今と同じく拒否する。
+  assert.ok(denied("git restore README.md"))
+})
+
+test("allowNamedFileRestore: オプション・ディレクトリ・glob・包み・入れ子・リダイレクトのある形は拒否のまま", () => {
+  for (const command of [
+    "git restore",
+    "git restore --source HEAD a.md",
+    "git restore --source=x a.md",
+    "git restore -s x a.md",
+    "git restore -W a.md",
+    "git restore --worktree a.md",
+    "git restore -SW a.md",
+    "git restore -p a.md",
+    "git restore --pathspec-from-file=list.txt",
+    "git restore src",
+    "git restore Makefile",
+    "git restore .gitignore",
+    "git restore .",
+    "git restore ..",
+    "git restore a/./b.md",
+    "git restore a/../b.md",
+    "git restore a//b.md",
+    "git restore docs/",
+    "git restore :/a.md",
+    "git restore '*.md'",
+    "git restore *.md",
+    "git restore 'a?.md'",
+    "git restore '[ab].md'",
+    "git restore 'a b.md'",
+    "git restore $F",
+    'git restore "$(echo a.md)"',
+    "git restore a.md > out.txt",
+    "git -c x=y restore a.md",
+    "/usr/bin/git restore a.md",
+    "env X=1 git restore a.md",
+    "X=1 git restore a.md",
+    "sh -c 'git restore a.md'",
+    "eval git restore a.md",
+    "git restore -- --staged",
+    "git restore -- a.md --staged",
+    "git restore --staged -W a.md",
+  ])
+    assert.ok(deniedNamed(command), command)
+  // 別の断片が拒否の規則に一致すれば拒否する。
+  assert.ok(deniedNamed(["git restore a.md", "git clean -fd"]))
+  // 同じ断片がほかの規則にも一致すれば拒否する（外すのは git restore * だけ）。
+  const rules = ["git restore *", "git restore * secret.md *"]
+  assert.equal(deniedNamed("git restore secret.md", rules)?.rule, "git restore * secret.md *")
+  assert.equal(deniedNamed("git restore other.md", rules), undefined)
+})
+
+test("allowNamedFileRestore: ステージの取り消しの除外は今のまま", () => {
+  for (const command of ["git restore --staged a.md", "git restore -S a.md", "git restore --staged --source=HEAD a.md"])
+    assert.equal(deniedNamed(command), undefined, command)
+})
+
+test("allowNamedFileRestore: 安全な操作の一覧には入らず、モデルの判定に回る", () => {
+  const operation: Operation = {
+    action: "shell",
+    content: "git restore README.md",
+    segments: ["git restore README.md"],
+    directory: "/work",
+    complete: true,
+    shell: "posix",
+  }
+  assert.equal(applyRules(operation, [], [], RULES, { allowNamedFileRestore: true }), undefined)
+  assert.equal(applyRules(operation, [], [], RULES)?.effect, "deny")
+})
