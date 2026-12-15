@@ -1,4 +1,5 @@
 import { needsAsk } from "./ask.ts"
+import { deniedCommand } from "./deny.ts"
 import { isSafeMcp } from "./safe/mcp.ts"
 import { isSafeShell } from "./safe/shell.ts"
 import type { Operation, Verdict } from "./types.ts"
@@ -27,6 +28,7 @@ export function applyRules(
   operation: Operation,
   safeCommands: readonly string[] = [],
   askCommands: readonly string[] = [],
+  denyCommands: readonly string[] = [],
 ): Verdict | undefined {
   const allow: Verdict = { effect: "allow", reason: "固定規則: 登録済みの操作", source: "rule" }
   if (operation.action !== "shell")
@@ -36,6 +38,9 @@ export function applyRules(
     const hit = FORBIDDEN.find((rule) => rule.pattern.test(segment.trim()))
     if (hit) return { effect: "deny", reason: `固定規則: ${hit.reason}`, source: "rule" }
   }
+  // 承認があっても実行しない操作。確認や安全な操作の一覧より先に当てる。
+  const denied = deniedCommand(denyCommands, operation.content, operation.segments, operation.shell ?? "posix")
+  if (denied) return { effect: "deny", reason: `固定規則: 必ず拒否する操作（denyCommands: ${denied.rule}）`, source: "rule" }
   // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
   if (needsAsk(askCommands, operation.content, operation.segments, operation.shell ?? "posix"))
     return { effect: "ask", reason: "固定規則: 人の確認が必要な操作（askCommands）", source: "rule" }

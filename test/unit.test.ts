@@ -62,6 +62,8 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     onRisk: "deny",
     safeCommands: [],
     askCommands: [],
+    denyCommands: [],
+    onFailure: "ask",
     agents: undefined,
     resolveAsk: false,
     audit: false,
@@ -672,6 +674,24 @@ test("設定: askCommands と agents を検証する", () => {
     { agents: "build" },
     { agents: [""] },
     { agents: ["  "] },
+  ])
+    assert.equal(parseConfig({ model: "p/m", ...options }).ok, false, JSON.stringify(options))
+})
+
+test("設定: denyCommands と onFailure を検証する", () => {
+  const good = parseConfig({ model: "p/m", denyCommands: ["git clean *", "!git clean -n *"], onFailure: "deny" })
+  assert.ok(good.ok)
+  assert.deepEqual([good.config.denyCommands, good.config.onFailure], [["git clean *", "!git clean -n *"], "deny"])
+  const defaults = parseConfig({ model: "p/m" })
+  assert.ok(defaults.ok)
+  assert.deepEqual([defaults.config.denyCommands, defaults.config.onFailure], [[], "ask"])
+  for (const options of [
+    { denyCommands: "git clean *" },
+    { denyCommands: [" "] },
+    { denyCommands: ["!"] },
+    { denyCommands: [1] },
+    { onFailure: "allow" },
+    { onFailure: true },
   ])
     assert.equal(parseConfig({ model: "p/m", ...options }).ok, false, JSON.stringify(options))
 })

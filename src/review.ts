@@ -52,11 +52,17 @@ export function explain(verdict: Verdict): string {
   return approval === undefined ? verdict.reason : `${verdict.reason}・承認なし（${percent(approval)}）`
 }
 
-/** 許可しなかったときに、エージェントへ返す文。 */
-export function message(effect: "ask" | "deny", reason: string): string {
-  return effect === "deny"
-    ? `安全審査で拒否: ${reason}。別の方法で回避しないでください。必要な操作なら、対象と影響を示して会話でユーザーの承認を得てください。`
-    : `安全審査で要確認: ${reason}`
+/**
+ * 許可しなかったときに、エージェントへ返す文。拒否の出どころで、次にしてほしいことが違う。
+ * 固定規則は承認があっても通らない。審査の失敗は、承認を得ても同じ結果になりうる。
+ */
+export function message(effect: "ask" | "deny", reason: string, source?: Verdict["source"]): string {
+  if (effect === "ask") return `安全審査で要確認: ${reason}`
+  if (source === "rule" && reason.includes("（denyCommands:"))
+    return `安全審査で拒否: ${reason}。承認があっても実行しません。別の方法で回避しないでください。必要なら、利用者にターミナルで実行してもらってください。`
+  if (source === "failure")
+    return `安全審査で拒否: 審査できなかったため実行しません（${reason}）。別の方法で回避せず、会話で利用者に伝えてください。`
+  return `安全審査で拒否: ${reason}。別の方法で回避しないでください。必要な操作なら、対象と影響を示して会話でユーザーの承認を得てください。`
 }
 
 /** 例外を、確認の画面に出せる短い説明にする。 */
@@ -114,7 +120,11 @@ export async function review(
   try {
     // 極端に長いものは、解析にも時間をかけない。
     if (operation.content.length > MAX_COMMAND * MAX_PARTS) return tooLong
-    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands)
+    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands)
+    // 審査の失敗を拒否にする設定では、全文の分からない操作は、固定の拒否のほかは確認にも許可にもせず、
+    // モデルにも尋ねない（許可されても実行しないため）。
+    if (!operation.complete && deps.config.onFailure === "deny" && fixed?.effect !== "deny")
+      return failure("コマンド全文を確認できません")
     if (fixed) return fixed
     onReview?.("approval")
     const { method } = deps.config

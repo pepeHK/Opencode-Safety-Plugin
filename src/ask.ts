@@ -41,7 +41,7 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 const DURATION = /^\d+(\.\d+)?[smhd]?$/
 
 /** パスと拡張子 .exe を除いた、小文字の実行ファイル名。 */
-const programName = (word: string) =>
+export const programName = (word: string) =>
   word
     .slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1)
     .replace(/\.exe$/i, "")
@@ -109,7 +109,12 @@ const MAX_DEPTH = 4
 
 /** 先頭の変数の代入、包み、実行ファイルのパス、gitのサブコマンドの前のオプションを除いた引数の並び。 */
 function canonicalWords(piece: string, dialect: Dialect): string[] {
-  const words = splitWords(piece, dialect)
+  return canonicalizeWords(splitWords(piece, dialect), dialect)
+}
+
+/** 分けた後の引数の並びから、先頭の変数の代入、包み、実行ファイルのパス、gitの前置きのオプションを除く。 */
+export function canonicalizeWords(input: readonly string[], dialect: Dialect = "posix"): string[] {
+  const words = [...input]
   let i = 0
   // 包みが入れ子でも、引数の数より多くは回らない。
   for (let guard = 0; guard <= words.length && i < words.length; guard++) {
@@ -151,7 +156,7 @@ export function canonicalCommand(piece: string, dialect: Dialect = "posix"): str
  * `sh -c '…'`・`bash -lc "…"`・`pwsh -Command "…"` の中身と、`eval` の引数。
  * これらは中身を別のコマンドとして実行するため、中身も照合の対象にする。
  */
-function innerScripts(words: readonly string[]): string[] {
+export function innerScripts(words: readonly string[]): string[] {
   const name = words[0] ?? ""
   if (name === "eval") return words.length > 1 ? [words.slice(1).join(" ")] : []
   if (!SHELLS.has(name)) return []

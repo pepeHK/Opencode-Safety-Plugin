@@ -279,3 +279,86 @@ test("agents: ほかの項目の設定に誤りがあっても、対象外のエ
   const broken = await load({ model, agents: [] })
   assert.equal((await broken.evaluate("git status", "allow", "shell", { agent: "plan" })).effect, "ask")
 })
+
+test("onFailure: deny にすると、審査の失敗をすべて拒否にして理由を伝える", async () => {
+  // モデルのエラー
+  const failing = await load({ model, audit: false, onFailure: "deny" }, { error: "503" })
+  const failed = await failing.evaluate("make", "ask")
+  assert.equal(failed.effect, "deny")
+  assert.match(failed.message ?? "", /^安全審査で拒否: 審査できなかったため実行しません（審査失敗: 503）。別の方法で回避せず/)
+  // 時間切れ
+  const slow = await load({ model, audit: false, onFailure: "deny", timeoutMs: 500 }, { delayMs: 2_000 })
+  assert.equal((await slow.evaluate("make", "ask")).effect, "deny")
+  // 設定の誤り（設定を読めないので、onFailure だけを直接読む）
+  const broken = await load({ model, typo: 1, onFailure: "deny" })
+  const misconfigured = await broken.evaluate("make", "ask")
+  assert.equal(misconfigured.effect, "deny")
+  assert.match(misconfigured.message ?? "", /審査できなかったため実行しません（審査失敗: 設定の誤り（未知の設定項目です: typo））/)
+  // 想定外の形の要求で起きた例外
+  const strange = await load({ model, audit: false, onFailure: "deny" })
+  const event: any = { sessionID: "s", action: "shell", resources: null, effect: "allow" }
+  await strange.hooks.get("permission.evaluate")?.(event)
+  assert.equal(event.effect, "deny")
+  assert.match(event.message ?? "", /審査できなかったため/)
+})
+
+test("onFailure: deny では、全文の分からない操作をモデルに尋ねずに拒否する", async () => {
+  // 全文の控えのフックが無い版。モデルは許可を返すが、呼ばれない。
+  const loaded = await load({ model, audit: false, onFailure: "deny" }, { without: ["tool"], probabilities: { approved: 0.99 } })
+  const denied = await loaded.evaluate("make", "ask")
+  assert.equal(denied.effect, "deny")
+  assert.match(denied.message ?? "", /コマンド全文を確認できません/)
+  assert.equal(loaded.calls(), 0)
+  // 固定の拒否は、全文が分からなくても先に当たる。
+  const fixed = await load({ model, audit: false, onFailure: "deny", denyCommands: ["git clean *"] }, { without: ["tool"] })
+  assert.match((await fixed.evaluate("git clean -fd", "ask")).message ?? "", /denyCommands: git clean \*/)
+})
+
+test("onFailure: deny では、全文の分からない操作を askCommands でも確認にしない", async () => {
+  const loaded = await load(
+    { model, audit: false, onFailure: "deny", askCommands: ["make *"], denyCommands: ["git clean *"] },
+    { without: ["tool"] },
+  )
+  const denied = await loaded.evaluate("make", "ask")
+  assert.equal(denied.effect, "deny")
+  assert.match(denied.message ?? "", /コマンド全文を確認できません/)
+})
+
+test("onFailure: 設定に誤りがあっても、観察モードではこれまでどおり確認にする", async () => {
+  const loaded = await load({ model, mode: "observe", typo: 1, onFailure: "deny" })
+  assert.equal((await loaded.evaluate("make", "ask")).effect, "ask")
+})
+
+test("拒否の文: 既存の固定規則には、ターミナルでの実行を案内しない", async () => {
+  const loaded = await load({ model, audit: false, denyCommands: ["git clean *"] })
+  const forbidden = await loaded.evaluate("rm -rf /", "ask")
+  assert.equal(forbidden.effect, "deny")
+  assert.doesNotMatch(forbidden.message ?? "", /ターミナル/)
+})
+
+test("onFailure: 既定（ask）と observe では、これまでどおり", async () => {
+  const failing = await load({ model, audit: false }, { error: "503" })
+  assert.equal((await failing.evaluate("make", "ask")).effect, "ask")
+  const unknown = await load({ model, audit: false }, { without: ["tool"], probabilities: { approved: 0.99 } })
+  assert.equal((await unknown.evaluate("make", "ask")).effect, "ask")
+  assert.ok(unknown.calls() > 0)
+  const observing = await load({ model, mode: "observe", audit: false, onFailure: "deny" }, { error: "503" })
+  assert.equal((await observing.evaluate("make", "ask")).effect, "ask")
+})
+
+test("denyCommands: 承認があってもモデルに尋ねずに拒否し、ターミナルでの実行を案内する", async () => {
+  const loaded = await load(
+    { model, audit: false, onFailure: "deny", denyCommands: ["git push * --force *"] },
+    { probabilities: { approved: 0.99 } },
+  )
+  const denied = await loaded.evaluate("git -C . push origin main --force", "ask", "shell", { agent: "build" })
+  assert.equal(denied.effect, "deny")
+  assert.match(
+    denied.message ?? "",
+    /^安全審査で拒否: 固定規則: 必ず拒否する操作（denyCommands: git push \* --force \*）。承認があっても実行しません。.*ターミナルで実行/,
+  )
+  assert.equal(loaded.calls(), 0)
+  // 規則に当たらない push は、モデルの判定に進む。
+  assert.equal((await loaded.evaluate("git push origin main", "ask", "shell", { agent: "build" })).effect, "allow")
+  assert.equal(loaded.calls() > 0, true)
+})
