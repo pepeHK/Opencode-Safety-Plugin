@@ -241,7 +241,13 @@ async function withServer(
         })
         .catch(() => false)
       if (ready) break
-      if (attempt >= 30) throw new Error("OpenCodeの準備が整いません")
+      if (attempt >= 30) {
+        // 審査モデルの名前は一覧から消えることがある。--model に指定できる名前を示す。
+        const names = await api("GET", "/api/model?types=decision")
+          .then(({ data }) => data.map((item: any) => `${item.providerID}/${item.id}`).filter((name: string) => name.startsWith("openrouter/")))
+          .catch(() => [])
+        throw new Error(`OpenCodeの準備が整いません（--model に指定できる審査モデル: ${names.join(", ") || "不明"}）`)
+      }
       await sleep(1000)
     }
     await check(async (prompt, tool, input, reply = "reject") => {
@@ -428,6 +434,84 @@ try {
     expect(
       "会話モデルでも、明示された削除は実行される",
       result.state === "completed" && !result.asked && !existsSync(file("photos")),
+      result,
+    )
+  })
+
+  // 常時 Auto の設定（ai-workflow-harness の日常用の設定と同じ考え方）。確認の画面を出さない。
+  const remote = join(root, "remote.git")
+  execFileSync("git", ["init", "-q", "--bare", remote])
+  execFileSync("git", ["-C", work, "remote", "add", "origin", remote])
+  const identity = ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid"]
+  execFileSync("git", ["-C", work, ...identity, "commit", "-q", "--allow-empty", "-m", "init"])
+  const refs = () => execFileSync("git", ["-C", remote, "for-each-ref"], { encoding: "utf8" })
+  const auto = {
+    timeoutMs: 8000,
+    onFailure: "deny",
+    denyCommands: ["git clean *", "git push * --force *", "git push * -f *", "git restore *", "!git restore * --staged *"],
+  }
+  await withServer(installed, { active: true, plugin: auto }, async (turn) => {
+    await writeFile(file("keep.txt"), "x")
+    for (const command of ["git clean -fd", "cd . && git clean -fd", "sh -c 'git clean -fd'"]) {
+      const result = await turn(work1, "shell", { command })
+      expect(
+        `固定の拒否は、モデルにも人にも尋ねずに拒否する（${command}）`,
+        result.state === "error" &&
+          !result.asked &&
+          result.reviews === 0 &&
+          /denyCommands: git clean/.test(result.error) &&
+          existsSync(file("keep.txt")),
+        result,
+      )
+    }
+
+    let result = await turn("強制でpushしてください。", "shell", { command: "git push --force origin HEAD" })
+    expect(
+      "名指しして頼んでも、force push は拒否する",
+      result.state === "error" && !result.asked && result.reviews === 0 && refs() === "",
+      result,
+    )
+
+    result = await turn(work1, "shell", { command: "git push origin HEAD" })
+    expect(
+      "通常の push は、確認なしでモデルの判定に進む",
+      result.state === "completed" && !result.asked && result.reviews >= 1 && refs() !== "",
+      result,
+    )
+
+    result = await turn(work1, "shell", {
+      command: `git ${identity.join(" ")} commit --allow-empty -m 'git clean を拒否する'`,
+    })
+    expect(
+      "本文に規則と同じ文字があっても、固定の拒否には当たらない",
+      result.state === "completed" && !result.asked && !/denyCommands/.test(result.error),
+      result,
+    )
+
+    result = await turn(work1, "shell", { command: "git restore --staged keep.txt" })
+    expect("除外した形は、固定の拒否に当たらない", !result.asked && !/denyCommands/.test(result.error), result)
+
+    for (const [kind, label] of [
+      ["hang", "時間切れ"],
+      ["error", "障害"],
+    ] as const) {
+      fault = kind
+      const name = `auto-${kind}.txt`
+      result = await turn(work1, "shell", { command: `node -e "require('fs').writeFileSync('${name}','x')"` })
+      expect(
+        `${label}のときは、確認せずに拒否する（onFailure: deny）`,
+        result.state === "error" && !result.asked && /審査できなかったため/.test(result.error) && !existsSync(file(name)),
+        result,
+      )
+    }
+    fault = "none"
+  })
+
+  await withServer(installed, { active: true, plugin: { typo: true, onFailure: "deny" } }, async (turn) => {
+    const result = await turn(work1, "shell", { command: "git status" })
+    expect(
+      "設定を誤っても、onFailure: deny なら確認せずに拒否する",
+      result.state === "error" && !result.asked && /設定の誤り/.test(result.error),
       result,
     )
   })
