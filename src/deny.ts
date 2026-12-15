@@ -213,17 +213,19 @@ function isNamedFile(word: string): boolean {
 /**
  * 名指しのファイルだけを戻す git restore か。正規化の前の語で、`git restore <パス…>` か
  * `git -C <dir> restore <パス…>` の形だけを認める（先頭の `--` は可、ほかのオプションは不可）。
- * 入れ子の中身と、リダイレクト・展開・コマンド置換のある断片は認めない。
+ * 入れ子の中身と、リダイレクト・展開・コマンド置換のある断片は認めない。OpenCode はコマンド置換や
+ * サブシェルの内側も断片として渡すため、全文を解析した最上位のコマンド（topLevel）と語が一致するものだけを認める。
  */
-function isNamedFileRestore(unit: Unit, source: string): boolean {
-  if (unit.nested || /[<>$`]/.test(source)) return false
+function isNamedFileRestore(unit: Unit, source: string, topLevel: ReadonlySet<string>): boolean {
+  if (unit.nested || /[<>$`]/.test(source) || !topLevel.has(JSON.stringify(unit.words))) return false
   const words = unit.words
   let i = 0
   if (words[i] !== "git") return false
   i++
   if (words[i] === "-C") {
+    // 値は、展開されない1つのディレクトリ（glob・波括弧・~ を含まない）だけを認める。
     const dir = words[i + 1]
-    if (dir === undefined || dir.startsWith("-")) return false
+    if (dir === undefined || dir.startsWith("-") || !PATH_WORD.test(dir)) return false
     i += 2
   }
   if (words[i] !== "restore") return false
@@ -259,12 +261,15 @@ export function deniedCommand(
       : dialect === "posix"
         ? (parsePosix(content) ?? []).map((tokens) => ({ words: tokens.map(({ value }) => value), text: content }))
         : []
+  // 名指しのファイルの git restore の例外は、OpenCode から断片が届いた POSIX のシェルだけで、
+  // 全文を解析できたときの最上位のコマンドに限る。
+  const topLevel =
+    options.allowNamedFileRestore && dialect === "posix" && segments.length > 0
+      ? new Set((parsePosix(content) ?? []).map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))
+      : undefined
   for (const source of sources)
     for (const unit of units(source.words, dialect, 0)) {
-      const skip =
-        options.allowNamedFileRestore && dialect === "posix" && isNamedFileRestore(unit, source.text)
-          ? RESTORE_RULE
-          : undefined
+      const skip = topLevel && isNamedFileRestore(unit, source.text, topLevel) ? RESTORE_RULE : undefined
       const rule = decide(denyCommands, unit.args, skip)
       if (rule !== undefined) return { rule, command: unit.args.join(" ") }
     }

@@ -10,12 +10,17 @@ interface Asked {
   readonly save: unknown
 }
 
+/**
+ * always の返事を受け取った要求。本人が Allow always を押した要求のほか、それで保存された承認により
+ * 自動で解決された別の要求にも always が届くため、本人が押したことまでは表さない。
+ * requestSave は要求が示した保存の候補で、実際に保存された範囲は保存された承認の一覧で確かめる。
+ */
 export interface AlwaysNote {
   readonly kind: "permission.always"
   readonly requestID: string
   readonly sessionID: unknown
   readonly action?: unknown
-  readonly save?: unknown
+  readonly requestSave?: unknown
   readonly resources?: unknown
 }
 
@@ -77,7 +82,7 @@ export class AlwaysWatcher {
       kind: "permission.always",
       requestID: data.requestID,
       sessionID: data.sessionID,
-      ...(asked ? { action: asked.action, save: redacted(asked.save) } : {}),
+      ...(asked ? { action: asked.action, requestSave: redacted(asked.save) } : {}),
       ...(asked && this.#includeCommand ? { resources: redacted(asked.resources) } : {}),
     }
   }

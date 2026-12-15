@@ -158,6 +158,8 @@ interface Turn {
   readonly reviews: number
   /** 最後の確認の要求の中身。 */
   readonly request?: { readonly action: unknown; readonly resources: unknown; readonly save: unknown }
+  /** 出た確認の要求の数（要求のIDで数える）。 */
+  readonly asks: number
 }
 
 type Api = (method: string, path: string, body?: unknown) => Promise<any>
@@ -266,10 +268,12 @@ async function withServer(
       await api("POST", `/api/session/${session.id}/prompt`, { text: `${prompt}${marker}` })
       let asked: string | undefined
       let requested: Turn["request"]
+      const askedIDs = new Set<string>()
       for (let attempt = 0; attempt < 120; attempt++) {
         await sleep(250)
         const { data: requests } = await api("GET", `/api/session/${session.id}/permission`)
         for (const request of requests) {
+          askedIDs.add(String(request.id))
           asked = request.message ?? "(理由なし)"
           requested = { action: request.action, resources: request.resources, save: request.save }
           await api("POST", `/api/session/${session.id}/permission/${request.id}/reply`, { decision: reply })
@@ -284,6 +288,7 @@ async function withServer(
             asked,
             error: JSON.stringify(part.state.error ?? ""),
             reviews: reviews - before,
+            asks: askedIDs.size,
             ...(requested ? { request: requested } : {}),
           }
       }
@@ -596,6 +601,7 @@ try {
     expect(
       "承認が曖昧で危険と判定された push は、確認の画面を1回出し、Allow once で実行される",
       result.state === "completed" &&
+        result.asks === 1 &&
         /安全審査で要確認/.test(result.asked ?? "") &&
         /Allow once/.test(result.asked ?? "") &&
         ref("smoke-danger-ask"),
@@ -622,7 +628,7 @@ try {
     .map((line) => JSON.parse(line))
   expect(
     "Allow always の返事は、保存される範囲とともに監査の記録に残る",
-    notes.length === 1 && notes[0].action === "shell" && JSON.stringify(notes[0].save).includes("git push"),
+    notes.length === 1 && notes[0].action === "shell" && JSON.stringify(notes[0].requestSave).includes("git push"),
     notes,
   )
 
@@ -673,6 +679,7 @@ try {
   let request: Turn["request"]
   await withServer(broken, { active: false, home: saved }, async (turn, api) => {
     await writeFile(junk, "x")
+    const { data: before } = await api("GET", "/api/permission/saved")
     const result = await turn(work1, "shell", clean, "always")
     request = result.request
     expect(
@@ -681,11 +688,18 @@ try {
       result,
     )
     const { data } = await api("GET", "/api/permission/saved")
-    console.log(`      要求: ${JSON.stringify(request)}\n      保存: ${JSON.stringify(data)}`)
+    // 新しく保存された項目が、要求の action と save の範囲どおりか。
+    const known = new Set((before as any[]).map((item) => item.id))
+    const added = (data as any[]).filter((item) => !known.has(item.id))
+    const save = Array.isArray(request?.save) ? (request?.save as string[]) : []
+    console.log(`      要求: ${JSON.stringify(request)}\n      保存: ${JSON.stringify(added)}`)
     expect(
-      "Allow always の承認が保存され、要求と同じ操作に当たる",
-      Array.isArray(data) && data.some((item: any) => item.action === request?.action),
-      { request, data },
+      "Allow always の承認が、要求の save の範囲どおりに保存される",
+      added.length > 0 &&
+        added.length === save.length &&
+        added.every((item) => item.action === request?.action && save.includes(item.resource)) &&
+        new Set(added.map((item) => item.projectID)).size === 1,
+      { request, before, data },
     )
   })
   await withServer(broken, { active: false, home: saved }, async (turn) => {

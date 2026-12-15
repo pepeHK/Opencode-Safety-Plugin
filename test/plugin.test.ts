@@ -32,12 +32,15 @@ interface Options {
   readonly without?: readonly string[]
   /** 購読で届くイベント。 */
   readonly events?: readonly unknown[]
+  /** 購読がイベントを渡した後に失敗する。 */
+  readonly subscribeError?: boolean
 }
 
 async function load(options: unknown, behavior: Options = {}) {
   const hooks = new Map<string, Hook>()
   let calls = 0
   const statuses: any[] = []
+  const subscriptions: { types?: readonly string[]; signal?: AbortSignal }[] = []
   const domain = (name: string) => ({
     hook: async (event: string, callback: Hook) => {
       hooks.set(`${name}.${event}`, callback)
@@ -67,8 +70,10 @@ async function load(options: unknown, behavior: Options = {}) {
     ...(behavior.events
       ? {
           event: {
-            subscribe: async function* () {
+            subscribe: async function* (options: { types?: readonly string[]; signal?: AbortSignal }) {
+              subscriptions.push(options)
               for (const item of behavior.events ?? []) yield item
+              if (behavior.subscribeError) throw new Error("stream broken")
             },
           },
         }
@@ -101,7 +106,7 @@ async function load(options: unknown, behavior: Options = {}) {
     hooks.get("tool.execute.after")?.({ tool: "shell", sessionID: "s", id: "c" })
     return event as { effect: string; message?: string }
   }
-  return { evaluate, cleanup, calls: () => calls, statuses, hooks }
+  return { evaluate, cleanup, calls: () => calls, statuses, hooks, subscriptions }
 }
 
 const model = "p/m"
@@ -425,7 +430,7 @@ test("Allow always: 確認の画面に always と答えたことを、要求の�
     .filter(Boolean)
     .map((line) => JSON.parse(line))
   assert.deepEqual(
-    notes.map(({ kind, action, save, requestID }) => [kind, action, save, requestID]),
+    notes.map(({ kind, action, requestSave, requestID }) => [kind, action, requestSave, requestID]),
     [
       ["permission.always", "shell", ["git push *"], "per_1"],
       ["permission.always", undefined, undefined, "per_x"],
@@ -433,4 +438,32 @@ test("Allow always: 確認の画面に always と答えたことを、要求の�
   )
   // コマンドは auditCommands のときだけ残す。
   assert.equal(notes[0].resources, undefined)
+})
+
+test("Allow always: 購読の対象を絞り、終了時に止める。購読が失敗しても審査は続き、知らせる", async () => {
+  const events = [
+    { type: "permission.asked", data: { id: "per_e1", sessionID: "s", action: "shell", resources: ["x"], save: ["x *"] } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_e1", reply: "always" } },
+  ]
+  const errors: string[] = []
+  const original = console.error
+  console.error = (...args: unknown[]) => void errors.push(args.join(" "))
+  try {
+    const loaded = await load({ model, auditCommands: false }, { events, subscribeError: true, probabilities: { irreversible: 0.9 } })
+    assert.deepEqual(loaded.subscriptions[0]?.types, ["permission.asked", "permission.replied"])
+    // 購読が失敗した後も、審査は今までどおり行う。
+    assert.equal((await loaded.evaluate("git push --force")).effect, "deny")
+    await loaded.cleanup?.()
+    assert.equal(loaded.subscriptions[0]?.signal?.aborted, true)
+    assert.ok(errors.some((line) => line.includes("Allow always の記録を続けられません")), errors.join("\n"))
+    // 失敗の前に届いた分は記録する。
+    const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+    assert.ok(lines.some((line) => line.includes('"per_e1"')))
+  } finally {
+    console.error = original
+  }
+  // 購読のない版でも読み込め、審査する。
+  const without = await load({ model, audit: true }, { probabilities: { irreversible: 0.9 } })
+  assert.equal((await without.evaluate("git push --force")).effect, "deny")
+  await without.cleanup?.()
 })

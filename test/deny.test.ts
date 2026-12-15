@@ -454,3 +454,37 @@ test("allowNamedFileRestore: 安全な操作の一覧には入らず、モデル
   assert.equal(applyRules(operation, [], [], RULES, { allowNamedFileRestore: true }), undefined)
   assert.equal(applyRules(operation, [], [], RULES)?.effect, "deny")
 })
+
+test("allowNamedFileRestore: 最上位のコマンドだけに効き、内側の断片・展開されうる -C・断片のない全文・不明なシェルでは拒否のまま", () => {
+  const opts = { allowNamedFileRestore: true }
+  // OpenCode はコマンド置換やサブシェルの内側も断片として渡す。内側の git restore には例外を効かせない。
+  for (const [content, segments] of [
+    ["echo $(git restore a.md)", ["echo $(git restore a.md)", "git restore a.md"]],
+    ["echo `git restore a.md`", ["echo `git restore a.md`", "git restore a.md"]],
+    ["(git restore a.md)", ["git restore a.md"]],
+    ["{ git restore a.md; }", ["git restore a.md"]],
+    ["sh -c 'git restore a.md'", ["sh -c 'git restore a.md'", "git restore a.md"]],
+    ["git restore a.md > out.txt", ["git restore a.md"]],
+  ] as const)
+    assert.ok(deniedCommand(RULES, content, segments, "posix", opts), content)
+  // 最上位でつないだ形には効く。
+  assert.equal(deniedCommand(RULES, "git restore a.md && git status", ["git restore a.md", "git status"], "posix", opts), undefined)
+  assert.equal(deniedCommand(RULES, "git -C repo restore a.md | cat", ["git -C repo restore a.md", "cat"], "posix", opts), undefined)
+  // -C の値が展開されうる形は拒否のまま。
+  for (const command of ["git -C {a,b} restore a.md", "git -C * restore a.md", "git -C ~/x restore a.md", "git -C '' restore a.md"])
+    assert.ok(deniedNamed(command), command)
+  // OpenCode から断片が届かないときは、全文の照合では例外を効かせない。
+  assert.ok(deniedCommand(RULES, "git restore a.md", [], "posix", opts))
+  // シェルが分からないときと PowerShell では、例外を効かせない。
+  const operation = (shell: Operation["shell"]): Operation => ({
+    action: "shell",
+    content: "git restore a.md",
+    segments: ["git restore a.md"],
+    directory: "/work",
+    complete: true,
+    shell,
+  })
+  assert.equal(applyRules(operation(undefined), [], [], RULES, opts)?.effect, "deny")
+  assert.equal(applyRules(operation("powershell"), [], [], RULES, opts)?.effect, "deny")
+  assert.equal(applyRules(operation("posix"), [], [], RULES, opts), undefined)
+})

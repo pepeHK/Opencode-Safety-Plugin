@@ -191,11 +191,15 @@ const plugin: Plugin.Plugin = {
             const note = watcher.handle(item)
             if (!note) continue
             console.error(
-              `[opencode-safety-plugin] 確認の画面で Allow always が選ばれました（${String(note.action ?? "不明")}: ${JSON.stringify(note.save ?? "不明")}）。保存された承認は、プラグインを読み込めないときに確認なしで通ります。`,
+              `[opencode-safety-plugin] 確認の要求に always の返事がありました（本人の Allow always か、保存した承認による自動の解決。${String(note.action ?? "不明")}: 保存の候補 ${JSON.stringify(note.requestSave ?? "不明")}）。保存された承認は、プラグインを読み込めないときに確認なしで通ります。`,
             )
             track(audit.note(note))
           }
-        })().catch(() => {})
+        })().catch((error: unknown) => {
+          // 終了時の中止のほかは、記録が止まったことを知らせる。審査には影響させない。
+          if (!watching.signal.aborted)
+            console.error(`[opencode-safety-plugin] Allow always の記録を続けられません: ${describe(error)}`)
+        })
       })
 
     // 終了前に、実行中の審査（観察モード）と記録の書き込みを待つ。
