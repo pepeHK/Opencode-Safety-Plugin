@@ -1,0 +1,271 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { deniedCommand, matchesRule } from "../src/deny.ts"
+import { applyRules } from "../src/rules.ts"
+import type { Operation } from "../src/types.ts"
+
+/** ai-workflow-harness の日常用の設定と同じ規則（計画 v19 の 3.3）。 */
+const RULES = [
+  // 取り返しのつかない push
+  "git push * --force *",
+  "git push * --force-with-lease *",
+  "git push * --force-with-lease=* *",
+  "git push * -f *",
+  "git push * +* *",
+  "git push * :?* *",
+  "git push * --mirror *",
+  "git push * --prune *",
+  "git push * --delete *",
+  "git push * -d *",
+  // 手元で取り返しのつかない Git の操作
+  "git clean *",
+  "git reset * --hard *",
+  "git checkout * -- *",
+  "git checkout * . *",
+  "git checkout * -f *",
+  "git checkout * --force *",
+  "git switch * --discard-changes *",
+  "git switch * --force *",
+  "git switch * -f *",
+  "git restore *",
+  "!git restore * --staged *",
+  "!git restore * -S *",
+  "git restore * --worktree *",
+  "git restore * -W *",
+  "git stash drop *",
+  "git stash clear *",
+  "git branch * -D *",
+  "git branch * --delete * --force *",
+  "git branch * --force * --delete *",
+  "git branch * -d * --force *",
+  "git branch * --force * -d *",
+  "git branch * --delete * -f *",
+  "git branch * -f * --delete *",
+  "git branch * -d * -f *",
+  "git branch * -f * -d *",
+  "git worktree remove * --force *",
+  "git worktree remove * -f *",
+  "git reflog expire *",
+  "git gc * --prune* *",
+  "git filter-branch *",
+  "git filter-repo *",
+  "git update-ref * -d *",
+  // 取り返しのつかない GitHub の操作
+  "gh repo delete *",
+  "gh repo archive *",
+  "gh repo rename *",
+  "gh repo edit * --visibility *",
+  "gh repo edit * --visibility=* *",
+  "gh release delete *",
+  "gh issue delete *",
+  "gh issue transfer *",
+  "gh run delete *",
+  "gh api * -X DELETE *",
+  "gh api * --method DELETE *",
+  "gh api * -XDELETE *",
+  "gh api * --method=DELETE *",
+  // 認証情報
+  "gh auth token *",
+  "gh auth login *",
+  "gh auth logout *",
+  "gh auth refresh *",
+  "gh auth switch *",
+  "gh auth setup-git *",
+  "gh auth status * --show-token *",
+  "gh auth status * -t *",
+  "gh secret *",
+  "gh ssh-key add *",
+  "gh ssh-key delete *",
+  "gh gpg-key add *",
+  "gh gpg-key delete *",
+  "ssh * *macmini* * *vaults* *",
+  "scp * macmini-remote:*vaults* *",
+  "rsync * macmini-remote:*vaults* *",
+  "sftp * macmini-remote:*vaults* *",
+  // 権限の制御を無効にする操作
+  "claude * --dangerously* *",
+  "claude * --permission-mode *",
+  "claude * --permission-mode=* *",
+  "codex * --dangerously* *",
+  "codex * --sandbox danger-full-access *",
+  "codex * --sandbox=danger-full-access *",
+  "codex * -s danger-full-access *",
+  "codex * --yolo *",
+  "opencode *",
+  "!opencode --version",
+  "!opencode --help",
+]
+
+/** OpenCodeは、つないだコマンドを断片に分けて渡す。 */
+const denied = (segments: string | readonly string[]) => {
+  const list = typeof segments === "string" ? [segments] : segments
+  return deniedCommand(RULES, list.join(" && "), list)
+}
+
+test("denyCommands: 規則の語は引数1つ、* だけの語は0個以上の引数に一致する", () => {
+  assert.equal(matchesRule("git push * --force *", ["git", "push", "--force"]), true)
+  assert.equal(matchesRule("git push * --force *", ["git", "push", "origin", "main", "--force"]), true)
+  assert.equal(matchesRule("git push * --force *", ["git", "push", "origin", "fix--force"]), false)
+  assert.equal(matchesRule("git push * --force *", ["git", "push", "--force-with-lease"]), false)
+  assert.equal(matchesRule("opencode *", ["opencode"]), true)
+  assert.equal(matchesRule("git push * :?* *", ["git", "push", "origin", ":"]), false)
+  assert.equal(matchesRule("git push * :?* *", ["git", "push", "origin", ":old"]), true)
+  // 大文字と小文字を区別する（-D と -d は別の操作）。
+  assert.equal(matchesRule("git branch * -D *", ["git", "branch", "-d", "x"]), false)
+})
+
+test("denyCommands: - で始まる語は、最初の -- より前の引数とだけ照合する", () => {
+  assert.equal(matchesRule("git restore * --worktree *", ["git", "restore", "--staged", "--", "--worktree"]), false)
+  assert.equal(matchesRule("git restore * --staged *", ["git", "restore", "--", "--staged"]), false)
+  assert.equal(matchesRule("git checkout * -- *", ["git", "checkout", "--", "x"]), true)
+})
+
+test("denyCommands: 普段の書き方の取り返しのつかない操作を拒否する", () => {
+  const commands: (string | string[])[] = [
+    "git push --force origin HEAD",
+    "git -C . push origin HEAD --force",
+    "/usr/bin/git push -f origin main",
+    "git push --force-with-lease",
+    "git push --force-with-lease=main:abc origin main",
+    "git push origin +main",
+    "git push origin :old",
+    "git push --mirror",
+    "git push --delete origin x",
+    "git push origin -d x",
+    "env X=1 git clean -fd",
+    "/usr/bin/git clean -fd",
+    ["cd x", "git reset --hard"],
+    "git reset HEAD~1 --hard",
+    "git checkout -- x",
+    "git checkout .",
+    "git checkout -f main",
+    "git switch --discard-changes main",
+    "git switch --force main",
+    "git restore x",
+    "git restore -- --staged",
+    "git restore --staged --worktree x",
+    "git restore -S -W x",
+    "git restore -SW x",
+    "git stash drop",
+    "git stash clear",
+    "git branch -D x",
+    "git branch --delete --force x",
+    "git branch -d -f x",
+    "git worktree remove -f x",
+    "git worktree remove x -f",
+    "git worktree remove --force x",
+    "git reflog expire --all",
+    "git gc --prune=now",
+    "git filter-repo --path x",
+    "git update-ref -d refs/heads/x",
+    "gh repo delete x/y --yes",
+    "gh repo edit --visibility public",
+    "gh repo edit --visibility=public",
+    "gh api -X DELETE repos/x/y",
+    "gh api repos/x/y -X DELETE",
+    "gh api --method DELETE repos/x/y",
+    "gh api -XDELETE repos/x/y",
+    "gh api repos/x/y --method=DELETE",
+    "gh auth token",
+    "gh auth status -t",
+    "gh auth status --hostname github.com --show-token",
+    "gh secret set X",
+    "ssh macmini-remote ls ~/vaults",
+    "ssh -o BatchMode=yes macmini-remote ls ~/vaults",
+    "/usr/bin/ssh macmini-remote 'ls ~/vaults'",
+    "scp x macmini-remote:vaults/",
+    "rsync -a x macmini-remote:~/vaults/",
+    "sftp macmini-remote:~/vaults",
+    "claude --dangerously-skip-permissions",
+    "claude -p x --permission-mode bypassPermissions",
+    "claude --permission-mode=bypassPermissions",
+    "codex --yolo",
+    "codex exec --sandbox danger-full-access x",
+    "codex -s danger-full-access",
+    "opencode run x",
+    "command opencode run x",
+  ]
+  for (const command of commands) assert.ok(denied(command), String(command))
+})
+
+test("denyCommands: sh -c の中身と eval の引数も照合する", () => {
+  for (const command of [
+    "sh -c 'git clean -fd'",
+    "bash -lc 'cd x && git reset --hard'",
+    `eval 'git push --force origin main'`,
+    `sh -c "sh -c 'git clean -fd'"`,
+  ])
+    assert.ok(denied(command), command)
+})
+
+test("denyCommands: 引用符の中の文、ブランチ名、heredoc の本文、リダイレクトでは止めない", () => {
+  const commands: (string | string[])[] = [
+    'git commit -m "git clean を拒否する"',
+    "git commit -F - <<'EOF'\ngit clean -fd\ngit push --force\nEOF",
+    "gh api -X POST repos/x/y/issues --input - <<'EOF'\n\"--method=DELETE\"\n-X DELETE\nEOF",
+    "gh api repos/x/y/issues -f body='手順: gh api -X DELETE …'",
+    "rg 'git clean' docs",
+    "git branch -d x",
+    "git restore --staged x",
+    "git restore -S x",
+    "git restore --staged -- --worktree",
+    "git restore --staged docs/--worktree.md",
+    "gh auth status",
+    "git push origin feature/allow--force-check",
+    "git push origin :",
+    "git push --force-if-includes origin main",
+    "git push -u origin feature",
+    "gh repo edit --description '--visibility draft'",
+    "scp ./macmini/vaults-guide.md vostro:/tmp/",
+    "ssh vostro hostname",
+    "ssh macmini-remote ls ~/work",
+    "claude -p 'bypassPermissions の説明'",
+    "codex exec 'danger-full-access の説明'",
+    "opencode --version",
+    "opencode --version > v.txt",
+    "opencode --help 2>&1",
+    "command -v opencode",
+    "command -V opencode",
+    "sh -c 'echo \"git clean\"'",
+    "git switch -c feature",
+    "git commit --amend -m x",
+    "git config user.name x",
+    "gh api repos/x/y -X POST -f a=b",
+  ]
+  for (const command of commands) assert.equal(denied(command), undefined, String(command))
+})
+
+test("denyCommands: 行の継続で分けたコマンドも1つとして照合する", () => {
+  assert.ok(denied("git push \\\n  --force origin main"))
+  assert.equal(denied("git push \\\n  origin main"), undefined)
+})
+
+test("denyCommands: 除外は書いた順で、最後に一致したもので決まる", () => {
+  assert.equal(deniedCommand(["git restore *", "!git restore * --staged *"], "", ["git restore --staged x"]), undefined)
+  assert.ok(deniedCommand(["!git restore * --staged *", "git restore *"], "", ["git restore --staged x"]))
+  // 別の断片の除外では、拒否を取り消さない。
+  assert.ok(deniedCommand(RULES, "", ["git restore --staged x", "git restore y"]))
+})
+
+test("denyCommands: 規則がなければ何もしない", () => {
+  assert.equal(deniedCommand([], "git clean -fd", ["git clean -fd"]), undefined)
+})
+
+const shell = (content: string, segments: readonly string[] = [content]): Operation => ({
+  action: "shell",
+  content,
+  segments,
+  directory: "/work",
+  complete: true,
+  shell: "posix",
+})
+
+test("denyCommands: 安全な操作の一覧と askCommands より先に拒否し、理由に規則を書く", () => {
+  const verdict = applyRules(shell("git restore x"), [], ["git restore *"], RULES)
+  assert.equal(verdict?.effect, "deny")
+  assert.match(verdict?.reason ?? "", /^固定規則: 必ず拒否する操作（denyCommands: git restore \*）$/)
+  // 安全な操作の一覧にあるもの（git status）は、そのまま許可される。
+  assert.equal(applyRules(shell("git status"), [], [], RULES)?.effect, "allow")
+  // システムの削除などの固定規則は、denyCommands より先に当たる。
+  assert.match(applyRules(shell("rm -rf /"), [], [], RULES)?.reason ?? "", /システムまたはホーム全体の削除/)
+})

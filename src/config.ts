@@ -28,6 +28,10 @@ export interface Config {
   readonly safeCommands: readonly string[]
   /** モデルを通さずに人へ確認するシェルのコマンド。断片ごとに照合する。 */
   readonly askCommands: readonly string[]
+  /** モデルを通さずに拒否するシェルのコマンド。断片ごとに、引数ごとに照合する。`!` で始まるものは除外。 */
+  readonly denyCommands: readonly string[]
+  /** 審査できなかったとき（設定の誤り、モデルの失敗、全文が取れない、例外）の判定。 */
+  readonly onFailure: "ask" | "deny"
   /** 審査するエージェント。未指定ならすべて。一覧にないエージェントの操作には手を付けない。 */
   readonly agents: readonly string[] | undefined
   /** 危険で承認のない操作をどうするか。ask にすると人に確認する。 */
@@ -95,6 +99,8 @@ const KEYS = new Set([
   "onRisk",
   "safeCommands",
   "askCommands",
+  "denyCommands",
+  "onFailure",
   "agents",
   "resolveAsk",
   "audit",
@@ -131,6 +137,8 @@ export function parseConfig(options: unknown): ConfigResult {
     onRisk = "deny",
     safeCommands = [],
     askCommands = [],
+    denyCommands = [],
+    onFailure = "ask",
     agents,
     thresholds = {},
     actions = DEFAULT_ACTIONS,
@@ -148,6 +156,12 @@ export function parseConfig(options: unknown): ConfigResult {
     return fail("safeCommands は空でない文字列の配列です")
   if (!Array.isArray(askCommands) || !askCommands.every((item) => typeof item === "string" && item.trim() !== ""))
     return fail("askCommands は空でない文字列の配列です")
+  if (
+    !Array.isArray(denyCommands) ||
+    !denyCommands.every((item) => typeof item === "string" && item.replace(/^!/, "").trim() !== "")
+  )
+    return fail("denyCommands は空でない文字列の配列です")
+  if (onFailure !== "ask" && onFailure !== "deny") return fail("onFailure は ask か deny です")
   if (agents !== undefined && !isAgentList(agents)) return fail("agents は空でない文字列の配列です")
   if (onRisk !== "deny" && onRisk !== "ask") return fail("onRisk は deny か ask です")
   if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !(timeoutMs >= 500 && timeoutMs <= 60_000)))
@@ -186,6 +200,8 @@ export function parseConfig(options: unknown): ConfigResult {
       onRisk,
       safeCommands: safeCommands as string[],
       askCommands: askCommands as string[],
+      denyCommands: denyCommands as string[],
+      onFailure,
       agents: agents as string[] | undefined,
       resolveAsk: options.resolveAsk !== false,
       audit: options.audit !== false,

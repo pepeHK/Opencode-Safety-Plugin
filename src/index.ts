@@ -9,6 +9,7 @@ import { combine, describe, explain, failure, message, review, STAGE_LABELS, typ
 import { isProtectedPath } from "./safe/sensitive.ts"
 import { oneLine, STATUS_RPC, type Status } from "./status.ts"
 import { textDecisions } from "./text.ts"
+import type { Verdict } from "./types.ts"
 
 /** 終了時に、実行中の審査と記録を待つ上限。 */
 const CLEANUP_MS = 10_000
@@ -46,10 +47,11 @@ const plugin: Plugin.Plugin = {
     if (!parsed.ok) {
       // 読込を失敗させると無審査になるため、対象の操作をすべて人の確認へ回す。
       console.error(`[opencode-safety-plugin] ${parsed.error}`)
+      const onFailure = (ctx.options as Record<string, unknown> | undefined)?.onFailure === "deny" ? "deny" : "ask"
       await ctx.permission.hook("evaluate", (event) => {
         if (event.effect === "deny" || !isTarget(event)) return
-        event.effect = "ask"
-        event.message = message("ask", failure(`設定の誤り（${parsed.error}）`).reason)
+        event.effect = onFailure
+        event.message = message(onFailure, failure(`設定の誤り（${parsed.error}）`).reason, "failure")
       })
       return
     }
@@ -107,7 +109,7 @@ const plugin: Plugin.Plugin = {
           command: channel ? oneLine(redact(operation.content.slice(0, DISPLAY_SOURCE))) : "",
           mode: config.mode,
         }
-        const verdict = await review(deps, event.sessionID, operation, (stage) =>
+        const reviewed = await review(deps, event.sessionID, operation, (stage) =>
           notify({
             ...base,
             state: "reviewing",
@@ -116,6 +118,9 @@ const plugin: Plugin.Plugin = {
             elapsedMs: Math.round(performance.now() - start),
           }),
         )
+        // 審査の失敗を拒否にする設定。失敗の理由はそのまま残す。
+        const verdict: Verdict =
+          reviewed.source === "failure" && config.onFailure === "deny" ? { ...reviewed, effect: "deny" } : reviewed
         const elapsedMs = Math.round(performance.now() - start)
         const effect = config.mode === "observe" ? verdict.effect : combine(original, verdict, config.resolveAsk)
         // 審査では許可でも、権限設定の ask が残るときは、その旨を理由にする。
@@ -127,15 +132,15 @@ const plugin: Plugin.Plugin = {
               audit.write({ operation, verdict, mode: config.mode, model, original, elapsedMs }),
             ),
           )
-        return { effect, reason }
+        return { effect, reason, source: verdict.source }
       }
       if (config.mode === "observe") {
         track(run())
         return
       }
-      const { effect, reason } = await run()
+      const { effect, reason, source } = await run()
       event.effect = effect
-      if (effect !== "allow") event.message = message(effect, reason)
+      if (effect !== "allow") event.message = message(effect, reason, effect === "deny" ? source : undefined)
     }
 
     // 審査の入口を最初に登録する。これだけは、使えなければ読込を失敗させる。
@@ -146,8 +151,8 @@ const plugin: Plugin.Plugin = {
       } catch (error) {
         // 想定外の失敗でも、無審査で通さない。
         if (config.mode === "observe") return
-        event.effect = "ask"
-        event.message = message("ask", failure(describe(error)).reason)
+        event.effect = config.onFailure
+        event.message = message(config.onFailure, failure(describe(error)).reason, "failure")
       }
     })
     // 全文の控え。使えなければ全文不明として、人の確認に回る。
