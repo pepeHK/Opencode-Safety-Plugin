@@ -47,7 +47,9 @@ const plugin: Plugin.Plugin = {
     if (!parsed.ok) {
       // 読込を失敗させると無審査になるため、対象の操作をすべて人の確認へ回す。
       console.error(`[opencode-safety-plugin] ${parsed.error}`)
-      const onFailure = (ctx.options as Record<string, unknown> | undefined)?.onFailure === "deny" ? "deny" : "ask"
+      // 設定を読めないので、onFailure と mode だけを直接読む。観察モードでは、これまでどおり確認にする。
+      const raw = (ctx.options ?? {}) as Record<string, unknown>
+      const onFailure = raw.onFailure === "deny" && raw.mode !== "observe" ? "deny" : "ask"
       await ctx.permission.hook("evaluate", (event) => {
         if (event.effect === "deny" || !isTarget(event)) return
         event.effect = onFailure

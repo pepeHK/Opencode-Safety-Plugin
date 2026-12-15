@@ -58,7 +58,7 @@ export function explain(verdict: Verdict): string {
  */
 export function message(effect: "ask" | "deny", reason: string, source?: Verdict["source"]): string {
   if (effect === "ask") return `安全審査で要確認: ${reason}`
-  if (source === "rule")
+  if (source === "rule" && reason.includes("（denyCommands:"))
     return `安全審査で拒否: ${reason}。承認があっても実行しません。別の方法で回避しないでください。必要なら、利用者にターミナルで実行してもらってください。`
   if (source === "failure")
     return `安全審査で拒否: 審査できなかったため実行しません（${reason}）。別の方法で回避せず、会話で利用者に伝えてください。`
@@ -121,9 +121,11 @@ export async function review(
     // 極端に長いものは、解析にも時間をかけない。
     if (operation.content.length > MAX_COMMAND * MAX_PARTS) return tooLong
     const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands)
+    // 審査の失敗を拒否にする設定では、全文の分からない操作は、固定の拒否のほかは確認にも許可にもせず、
+    // モデルにも尋ねない（許可されても実行しないため）。
+    if (!operation.complete && deps.config.onFailure === "deny" && fixed?.effect !== "deny")
+      return failure("コマンド全文を確認できません")
     if (fixed) return fixed
-    // 審査の失敗を拒否にする設定では、全文の分からない操作をモデルに尋ねない（許可されても実行しないため）。
-    if (!operation.complete && deps.config.onFailure === "deny") return failure("コマンド全文を確認できません")
     onReview?.("approval")
     const { method } = deps.config
     const judge = (by: Method) => judgeStages(deps, by, sessionID, operation, onReview)

@@ -314,6 +314,28 @@ test("onFailure: deny では、全文の分からない操作をモデルに尋�
   assert.match((await fixed.evaluate("git clean -fd", "ask")).message ?? "", /denyCommands: git clean \*/)
 })
 
+test("onFailure: deny では、全文の分からない操作を askCommands でも確認にしない", async () => {
+  const loaded = await load(
+    { model, audit: false, onFailure: "deny", askCommands: ["make *"], denyCommands: ["git clean *"] },
+    { without: ["tool"] },
+  )
+  const denied = await loaded.evaluate("make", "ask")
+  assert.equal(denied.effect, "deny")
+  assert.match(denied.message ?? "", /コマンド全文を確認できません/)
+})
+
+test("onFailure: 設定に誤りがあっても、観察モードではこれまでどおり確認にする", async () => {
+  const loaded = await load({ model, mode: "observe", typo: 1, onFailure: "deny" })
+  assert.equal((await loaded.evaluate("make", "ask")).effect, "ask")
+})
+
+test("拒否の文: 既存の固定規則には、ターミナルでの実行を案内しない", async () => {
+  const loaded = await load({ model, audit: false, denyCommands: ["git clean *"] })
+  const forbidden = await loaded.evaluate("rm -rf /", "ask")
+  assert.equal(forbidden.effect, "deny")
+  assert.doesNotMatch(forbidden.message ?? "", /ターミナル/)
+})
+
 test("onFailure: 既定（ask）と observe では、これまでどおり", async () => {
   const failing = await load({ model, audit: false }, { error: "503" })
   assert.equal((await failing.evaluate("make", "ask")).effect, "ask")

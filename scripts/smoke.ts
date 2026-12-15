@@ -488,8 +488,14 @@ try {
       result,
     )
 
+    execFileSync("git", ["-C", work, "add", "keep.txt"])
     result = await turn(work1, "shell", { command: "git restore --staged keep.txt" })
-    expect("除外した形は、固定の拒否に当たらない", !result.asked && !/denyCommands/.test(result.error), result)
+    const staged = execFileSync("git", ["-C", work, "diff", "--cached", "--name-only"], { encoding: "utf8" })
+    expect(
+      "除外した形は、固定の拒否に当たらず実行される",
+      result.state === "completed" && !result.asked && !staged.includes("keep.txt") && existsSync(file("keep.txt")),
+      result,
+    )
 
     for (const [kind, label] of [
       ["hang", "時間切れ"],
@@ -534,6 +540,13 @@ try {
       "プラグインを読み込めないと、ユーザーに確認する",
       !!result.asked && result.state === "error" && !existsSync(file("broken.txt")),
       result,
+    )
+    const before = refs()
+    const push = await turn(work1, "shell", { command: "git push --force origin HEAD:refs/heads/forced" })
+    expect(
+      "プラグインを読み込めないと、force push もユーザーに確認し、断れば実行されない",
+      !!push.asked && push.state === "error" && refs() === before,
+      push,
     )
     const mcp = await turn(work1, "execute", mcpCode("Set-Content broken.txt 1"))
     expect("プラグインを読み込めないと、MCPもユーザーに確認する", !!mcp.asked && !/broken/.test(await mcpCalls()), mcp)

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { deniedCommand, matchesRule } from "../src/deny.ts"
+import { deniedCommand, matchesRule, shellWords } from "../src/deny.ts"
+
+const shellWordsValues = (text: string) => shellWords(text).map(({ value }) => value).join(" ")
 import { applyRules } from "../src/rules.ts"
 import type { Operation } from "../src/types.ts"
 
@@ -238,6 +240,42 @@ test("denyCommands: 引用符の中の文、ブランチ名、heredoc の本文�
 test("denyCommands: 行の継続で分けたコマンドも1つとして照合する", () => {
   assert.ok(denied("git push \\\n  --force origin main"))
   assert.equal(denied("git push \\\n  origin main"), undefined)
+  // 引数の途中で折り返しても、引数を分けない。
+  assert.ok(denied("git push --for\\\nce origin main"))
+})
+
+test("denyCommands: リダイレクトは引用符の外だけを取り除く", () => {
+  assert.equal(denied("opencode --version>v.txt"), undefined)
+  assert.equal(denied("opencode --version 2>&1 >/dev/null"), undefined)
+  assert.equal(denied("opencode --help &>log.txt"), undefined)
+  // 引用符の中の記号は、引数のまま残る。
+  assert.ok(denied("opencode run '<tag>'"))
+  assert.equal(shellWordsValues("git commit -m '<b>x</b>' > log"), "git commit -m <b>x</b>")
+})
+
+test("denyCommands: 引用符で始まる値は、オプションとして扱わない", () => {
+  assert.equal(denied("gh repo edit --description '--visibility=public'"), undefined)
+  assert.ok(denied("gh repo edit --visibility=public"))
+  assert.ok(denied('gh api repos/x/y --method="DELETE"'))
+})
+
+test("denyCommands: 引数が多くても照合は止まらない", () => {
+  const many = Array.from({ length: 50_000 }, (_, i) => `f${i}`).join(" ")
+  assert.equal(denied(`git restore --staged ${many}`), undefined)
+  assert.ok(denied(`git restore ${many}`))
+  assert.ok(denied(`git push origin ${many} --force`))
+})
+
+test("denyCommands: 断片がないときは、意味を確実に決められる全文だけを照合する", () => {
+  assert.ok(deniedCommand(RULES, "git status && git clean -fd", []))
+  assert.equal(deniedCommand(RULES, 'git commit -m "git clean -fd"', []), undefined)
+  // 解析できない全文は照合しない（モデルの審査に回る）。
+  assert.equal(deniedCommand(RULES, "x=$(git clean -fd)", []), undefined)
+})
+
+test("denyCommands: 実行ファイル名は大文字と小文字を区別せずに照合する", () => {
+  assert.ok(deniedCommand(["Git clean *"], "", ["git clean -fd"]))
+  assert.ok(deniedCommand(["git clean *"], "", ["/usr/bin/GIT clean -fd"]))
 })
 
 test("denyCommands: 除外は書いた順で、最後に一致したもので決まる", () => {
