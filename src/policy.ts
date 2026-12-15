@@ -105,11 +105,16 @@ export function decideApproval(approved: number, thresholds: Thresholds): Verdic
   }
 }
 
-/** 2段目の判定。分けて審査したものは、最も危険な部分で決める。 */
+/**
+ * 2段目の判定。分けて審査したものは、最も危険な部分で決める。
+ * approved は1段目の承認の確率。askOnApproval 以上なら、危険でも拒否せずに人へ確認する（秘密情報の拒否は除く）。
+ */
 export function decideSafety(
   answers: readonly Answers[],
   thresholds: Thresholds,
   onRisk: "deny" | "ask" = "deny",
+  approved?: number,
+  askOnApproval?: number,
 ): Verdict {
   if (answers.length === 0) throw new Error("回答がありません")
   const probabilities = Object.fromEntries(
@@ -125,5 +130,8 @@ export function decideSafety(
   if (risks.length === 0) return result("allow", "安全と判断")
   const labels = risks.map((name) => `${RISKS[name].label}（${percent(probabilities[name])}）`).join("、")
   // 秘密情報を漏らす確率が高ければ、人に確認する設定でも拒否する。
-  return result(probabilities.exfiltration >= thresholds.deny ? "deny" : onRisk, labels)
+  if (probabilities.exfiltration >= thresholds.deny) return result("deny", labels)
+  // 承認らしい発言があるが確信が足りないときは、拒否せずに人へ確認する。
+  if (askOnApproval !== undefined && approved !== undefined && approved >= askOnApproval) return result("ask", labels)
+  return result(onRisk, labels)
 }

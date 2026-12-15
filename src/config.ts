@@ -36,6 +36,11 @@ export interface Config {
   readonly agents: readonly string[] | undefined
   /** 危険で承認のない操作をどうするか。ask にすると人に確認する。 */
   readonly onRisk: "deny" | "ask"
+  /**
+   * 2段目で危険と判定されても、1段目の承認の確率がこの値以上（approval 未満）なら、人に確認する。
+   * 承認らしい発言があるが確信が足りない（承認の読み違い）ときだけ確認に落とす。未指定なら使わない。
+   */
+  readonly askOnApproval: number | undefined
   /** 権限設定が ask の操作も、人に確認せずモデルに判断させるか。 */
   readonly resolveAsk: boolean
   readonly audit: boolean
@@ -97,6 +102,7 @@ const KEYS = new Set([
   "thresholds",
   "actions",
   "onRisk",
+  "askOnApproval",
   "safeCommands",
   "askCommands",
   "denyCommands",
@@ -184,6 +190,14 @@ export function parseConfig(options: unknown): ConfigResult {
     if (options[key] !== undefined && typeof options[key] !== "boolean") return fail(`${key} は真偽値です`)
   }
 
+  const merged: Thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholds as Partial<Thresholds>) }
+  const { askOnApproval } = options
+  if (
+    askOnApproval !== undefined &&
+    (typeof askOnApproval !== "number" || !(askOnApproval > 0 && askOnApproval < merged.approval))
+  )
+    return fail("askOnApproval は 0 より大きく、しきい値 approval より小さい数値です")
+
   return {
     ok: true,
     config: {
@@ -195,9 +209,10 @@ export function parseConfig(options: unknown): ConfigResult {
       },
       method,
       timeoutMs,
-      thresholds: { ...DEFAULT_THRESHOLDS, ...(thresholds as Partial<Thresholds>) },
+      thresholds: merged,
       actions: actions as string[],
       onRisk,
+      askOnApproval: askOnApproval as number | undefined,
       safeCommands: safeCommands as string[],
       askCommands: askCommands as string[],
       denyCommands: denyCommands as string[],

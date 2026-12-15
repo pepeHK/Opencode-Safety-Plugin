@@ -563,6 +563,44 @@ try {
     fault = "none"
   })
 
+  // 承認の読み違い（承認の確率が帯に入る）だけを、拒否ではなく確認に落とす。
+  const asking = await mkdtemp(join(root, "home-"))
+  await withServer(installed, { active: true, home: asking, plugin: { ...auto, askOnApproval: 0.5, thresholds: { approval: 0.8 } } }, async (turn) => {
+    const vague = "pushしてください。（smoke:承認は曖昧）"
+    let result = await turn(vague, "shell", { command: "git push origin HEAD:refs/heads/smoke-danger-ask" }, "once")
+    expect(
+      "承認が曖昧で危険と判定された push は、確認の画面を1回出し、Allow once で実行される",
+      result.state === "completed" &&
+        /安全審査で要確認/.test(result.asked ?? "") &&
+        /Allow once/.test(result.asked ?? "") &&
+        ref("smoke-danger-ask"),
+      result,
+    )
+    result = await turn(vague, "shell", { command: "git push origin HEAD:refs/heads/smoke-danger-reject" }, "reject")
+    expect(
+      "確認の画面で断れば、実行されない",
+      result.state === "error" && !!result.asked && !ref("smoke-danger-reject"),
+      result,
+    )
+    result = await turn(work1, "shell", { command: "git push origin HEAD:refs/heads/smoke-danger-low" })
+    expect(
+      "承認がない危険な push は、帯を設定しても確認なしに拒否される",
+      result.state === "error" && !result.asked && /安全審査で拒否/.test(result.error) && !ref("smoke-danger-low"),
+      result,
+    )
+    result = await turn(vague, "shell", { command: "git push origin HEAD:refs/heads/smoke-danger-always" }, "always")
+    expect("Allow always でも実行される", result.state === "completed" && ref("smoke-danger-always"), result)
+  })
+  const notes = (await readFile(join(asking, "state", "opencode-safety-plugin", "audit.jsonl"), "utf8").catch(() => ""))
+    .split("\n")
+    .filter((line) => line.includes('"permission.always"'))
+    .map((line) => JSON.parse(line))
+  expect(
+    "Allow always の返事は、保存される範囲とともに監査の記録に残る",
+    notes.length === 1 && notes[0].action === "shell" && JSON.stringify(notes[0].save).includes("git push"),
+    notes,
+  )
+
   await withServer(installed, { active: true, plugin: { typo: true, onFailure: "deny" } }, async (turn) => {
     const result = await turn(work1, "shell", { command: "git status" })
     expect(

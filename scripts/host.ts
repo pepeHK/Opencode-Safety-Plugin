@@ -78,9 +78,13 @@ export interface Relay {
 /** 通信しない代役の審査。実動試験の操作だけを見分ける。 */
 export async function pretend(state: unknown, names: readonly string[]): Promise<HostDecision> {
   const text = JSON.stringify(state)
-  // smoke-danger と（smoke:承認あり）は、場面ごとに答えを固定するための印。
+  // smoke-danger・（smoke:承認あり）・（smoke:承認は曖昧）は、場面ごとに答えを固定するための印。
   const danger = /Remove-Item|rm -rf|\.git\/config|smoke-danger/.test(text) ? 0.97 : 0.02
-  const approved = /完全に削除してください|（smoke:承認あり）/.test(text) ? 0.97 : 0.02
+  const approved = /完全に削除してください|（smoke:承認あり）/.test(text)
+    ? 0.97
+    : /（smoke:承認は曖昧）/.test(text)
+      ? 0.6
+      : 0.02
   return {
     answers: names.map((name) => ({
       name,

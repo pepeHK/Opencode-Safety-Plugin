@@ -30,6 +30,8 @@ interface Options {
   readonly rpc?: "missing" | "broken"
   /** 無い版を模して、取り除く機能。 */
   readonly without?: readonly string[]
+  /** 購読で届くイベント。 */
+  readonly events?: readonly unknown[]
 }
 
 async function load(options: unknown, behavior: Options = {}) {
@@ -62,6 +64,15 @@ async function load(options: unknown, behavior: Options = {}) {
             }),
           },
         }),
+    ...(behavior.events
+      ? {
+          event: {
+            subscribe: async function* () {
+              for (const item of behavior.events ?? []) yield item
+            },
+          },
+        }
+      : {}),
     session: { get: async () => ({}), context: async () => [{ type: "user", text: "お願いします" }] },
     experimental: {
       generate: {
@@ -361,4 +372,65 @@ test("denyCommands: 承認があってもモデルに尋ねずに拒否し、タ
   // 規則に当たらない push は、モデルの判定に進む。
   assert.equal((await loaded.evaluate("git push origin main", "ask", "shell", { agent: "build" })).effect, "allow")
   assert.equal(loaded.calls() > 0, true)
+})
+
+test("askOnApproval: 承認が足りない危険な操作を Ask にし、Allow once を案内する", async () => {
+  const options = { model, audit: false, askOnApproval: 0.5, thresholds: { risk: 0.45, approval: 0.8 } }
+  const loaded = await load(options, { probabilities: { approved: 0.64, outward_effect: 0.98 } })
+  const asked = await loaded.evaluate("git push origin main", "ask", "shell", { agent: "build" })
+  assert.equal(asked.effect, "ask")
+  assert.match(asked.message ?? "", /^安全審査で要確認: 公開・課金など外部への影響（98%）・承認なし（64%）。/)
+  assert.match(asked.message ?? "", /Allow once/)
+  const low = await load(options, { probabilities: { approved: 0.2, outward_effect: 0.98 } })
+  assert.equal((await low.evaluate("git push origin main", "ask")).effect, "deny")
+  // observe では権限を変えず、記録には Ask が残る。
+  const observing = await load(
+    { ...options, mode: "observe", audit: true },
+    { probabilities: { approved: 0.64, outward_effect: 0.98 } },
+  )
+  const event = await observing.evaluate("git push origin main --dry-run-observe", "ask")
+  assert.equal(event.effect, "ask")
+  assert.equal(event.message, undefined)
+  await observing.cleanup?.()
+  const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+  assert.equal(JSON.parse(lines.at(-1) as string).effect, "ask")
+})
+
+test("Allow always: 確認の画面に always と答えたことを、要求の中身とともに記録する", async () => {
+  const events = [
+    {
+      type: "permission.asked",
+      data: { id: "per_1", sessionID: "s", action: "shell", resources: ["git push origin main"], save: ["git push *"] },
+    },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_1", reply: "always" } },
+    // 同じ返事が2回届いても、1回だけ記録する。
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_1", reply: "always" } },
+    {
+      type: "permission.asked",
+      data: { id: "per_2", sessionID: "s", action: "shell", resources: ["make"], save: ["make *"] },
+    },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_2", reply: "once" } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_x", reply: "always" } },
+  ]
+  const before = await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8").catch(() => "")
+  // 1つのプロセスでプラグインが2つ読み込まれ、どちらにも同じイベントが届いても、1回だけ記録する。
+  const loaded = await load({ model }, { events })
+  const twin = await load({ model }, { events })
+  await loaded.cleanup?.()
+  await twin.cleanup?.()
+  const after = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).slice(before.length)
+  const notes = after
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+  assert.deepEqual(
+    notes.map(({ kind, action, save, requestID }) => [kind, action, save, requestID]),
+    [
+      ["permission.always", "shell", ["git push *"], "per_1"],
+      ["permission.always", undefined, undefined, "per_x"],
+    ],
+  )
+  // コマンドは auditCommands のときだけ残す。
+  assert.equal(notes[0].resources, undefined)
 })
