@@ -488,3 +488,26 @@ test("allowNamedFileRestore: 最上位のコマンドだけに効き、内側の
   assert.equal(applyRules(operation("powershell"), [], [], RULES, opts)?.effect, "deny")
   assert.equal(applyRules(operation("posix"), [], [], RULES, opts), undefined)
 })
+
+test("allowNamedFileRestore: 制御構文のある操作と、全文の分からない操作では効かせない", () => {
+  const opts = { allowNamedFileRestore: true }
+  for (const content of [
+    "if true\nthen\ngit restore a.md\nfi",
+    "while true; do\ngit restore a.md\ndone",
+    "for f in x\ndo\ngit restore a.md\ndone",
+    "until false\ndo\ngit restore a.md\ndone",
+    "if true; then :; else git restore a.md; fi",
+    "time git restore a.md",
+    "coproc git restore a.md",
+  ])
+    assert.ok(deniedCommand(RULES, content, ["git restore a.md"], "posix", opts), content)
+  const partial: Operation = {
+    action: "shell",
+    content: "git restore a.md",
+    segments: ["git restore a.md"],
+    directory: "/work",
+    complete: false,
+    shell: "posix",
+  }
+  assert.equal(applyRules(partial, [], [], RULES, opts)?.effect, "deny")
+})

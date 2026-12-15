@@ -196,6 +196,12 @@ function units(words: readonly string[], dialect: Dialect, depth: number): Unit[
   return found
 }
 
+/** シェルの予約語と、続くコマンドを内側で動かす語。 */
+const RESERVED = new Set([
+  "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "select", "case", "esac",
+  "in", "function", "time", "coproc", "!", "{", "}", "[[", "]]",
+])
+
 /** allowNamedFileRestore で外す規則。ひな型の書き方と同じ文字列のときだけ外す。 */
 const RESTORE_RULE = "git restore *"
 /** 名指しのファイルのパス。英数字・_・.・/・- だけで、最後の要素が拡張子つきのファイル名。 */
@@ -263,9 +269,12 @@ export function deniedCommand(
         : []
   // 名指しのファイルの git restore の例外は、OpenCode から断片が届いた POSIX のシェルだけで、
   // 全文を解析できたときの最上位のコマンドに限る。
+  // parsePosix は制御構文（if・while など）の構造を追わず、内側のコマンドも同じ階層に返すため、
+  // 予約語で始まるコマンドがあれば、その操作では例外を効かせない。
+  const parsed = options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 ? parsePosix(content) : undefined
   const topLevel =
-    options.allowNamedFileRestore && dialect === "posix" && segments.length > 0
-      ? new Set((parsePosix(content) ?? []).map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))
+    parsed && !parsed.some((tokens) => RESERVED.has(tokens[0]?.value ?? ""))
+      ? new Set(parsed.map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))
       : undefined
   for (const source of sources)
     for (const unit of units(source.words, dialect, 0)) {

@@ -34,13 +34,15 @@ interface Options {
   readonly events?: readonly unknown[]
   /** 購読がイベントを渡した後に失敗する。 */
   readonly subscribeError?: boolean
+  /** 購読がイベントを渡した後、中止の合図まで待ち続ける。 */
+  readonly subscribeWait?: boolean
 }
 
 async function load(options: unknown, behavior: Options = {}) {
   const hooks = new Map<string, Hook>()
   let calls = 0
   const statuses: any[] = []
-  const subscriptions: { types?: readonly string[]; signal?: AbortSignal }[] = []
+  const subscriptions: { types?: readonly string[]; signal?: AbortSignal; ended?: boolean }[] = []
   const domain = (name: string) => ({
     hook: async (event: string, callback: Hook) => {
       hooks.set(`${name}.${event}`, callback)
@@ -71,9 +73,13 @@ async function load(options: unknown, behavior: Options = {}) {
       ? {
           event: {
             subscribe: async function* (options: { types?: readonly string[]; signal?: AbortSignal }) {
-              subscriptions.push(options)
+              const record: { types?: readonly string[]; signal?: AbortSignal; ended?: boolean } = { ...options }
+              subscriptions.push(record)
               for (const item of behavior.events ?? []) yield item
               if (behavior.subscribeError) throw new Error("stream broken")
+              if (behavior.subscribeWait && options.signal && !options.signal.aborted)
+                await new Promise((resolve) => options.signal?.addEventListener("abort", resolve, { once: true }))
+              record.ended = true
             },
           },
         }
@@ -466,4 +472,22 @@ test("Allow always: 購読の対象を絞り、終了時に止める。購読が
   const without = await load({ model, audit: true }, { probabilities: { irreversible: 0.9 } })
   assert.equal((await without.evaluate("git push --force")).effect, "deny")
   await without.cleanup?.()
+})
+
+test("Allow always: 購読を待っている間に終了しても、中止の合図で購読を閉じ、受け取った分を書き終える", async () => {
+  const events = [
+    { type: "permission.asked", data: { id: "per_w1", sessionID: "s", action: "shell", resources: ["y"], save: ["y *"] } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_w1", reply: "always" } },
+  ]
+  const loaded = await load({ model }, { events, subscribeWait: true })
+  // 購読がイベントを渡し終え、待ちに入るまで待つ。
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(loaded.subscriptions[0]?.ended, undefined)
+  const start = performance.now()
+  await loaded.cleanup?.()
+  assert.ok(performance.now() - start < 1_000)
+  assert.equal(loaded.subscriptions[0]?.signal?.aborted, true)
+  assert.equal(loaded.subscriptions[0]?.ended, true)
+  const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+  assert.ok(lines.some((line) => line.includes('"per_w1"')))
 })

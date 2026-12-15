@@ -45,8 +45,12 @@ export function applyRules(
     operation.content,
     operation.segments,
     operation.shell ?? "posix",
-    // シェルが分からないときは、名指しのファイルの git restore の例外を効かせない。
-    { ...denyOptions, allowNamedFileRestore: denyOptions.allowNamedFileRestore === true && operation.shell === "posix" },
+    // シェルが分からないときと、全文が分からないときは、名指しのファイルの git restore の例外を効かせない。
+    {
+      ...denyOptions,
+      allowNamedFileRestore:
+        denyOptions.allowNamedFileRestore === true && operation.shell === "posix" && operation.complete,
+    },
   )
   if (denied) return { effect: "deny", reason: `固定規則: 必ず拒否する操作（denyCommands: ${denied.rule}）`, source: "rule" }
   // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
