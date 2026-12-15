@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { deniedCommand, matchesRule, shellWords } from "../src/deny.ts"
 
-const shellWordsValues = (text: string) => shellWords(text).map(({ value }) => value).join(" ")
+const shellWordsValues = (text: string) => shellWords(text).join(" ")
 import { applyRules } from "../src/rules.ts"
 import type { Operation } from "../src/types.ts"
 
@@ -253,10 +253,31 @@ test("denyCommands: リダイレクトは引用符の外だけを取り除く", 
   assert.equal(shellWordsValues("git commit -m '<b>x</b>' > log"), "git commit -m <b>x</b>")
 })
 
-test("denyCommands: 引用符で始まる値は、オプションとして扱わない", () => {
-  assert.equal(denied("gh repo edit --description '--visibility=public'"), undefined)
+test("denyCommands: オプションと値は引用符で見分けない（値がオプションの形なら、安全側に拒否する）", () => {
   assert.ok(denied("gh repo edit --visibility=public"))
   assert.ok(denied('gh api repos/x/y --method="DELETE"'))
+  assert.ok(denied("git push '--force' origin main"))
+  // 説明文の値がオプションと同じ形のときも拒否する（受け入れた安全側の誤り）。
+  assert.ok(denied("gh repo edit --description '--visibility=public'"))
+  // 断片なしで解析した場合と入れ子の場合も、同じ結果になる。
+  assert.ok(deniedCommand(RULES, `gh api repos/x/y --method="DELETE"`, []))
+  assert.ok(denied(`sh -c 'gh api repos/x/y --method="DELETE"'`))
+})
+
+test("denyCommands: heredoc の行を継続しても、次の行の引数を落とさない", () => {
+  assert.ok(denied("git push origin main \\\n --force <<'EOF'\nbody\nEOF"))
+  assert.ok(denied("git push <<'EOF' \\\n --force\nbody\nEOF"))
+})
+
+test("denyCommands: &> の前の数字は引数のまま", () => {
+  assert.deepEqual(shellWords("git push origin 2&>log"), ["git", "push", "origin", "2"])
+  assert.deepEqual(shellWords("cmd 2>log"), ["cmd"])
+  assert.deepEqual(shellWords("cmd '2'>log"), ["cmd", "2"])
+})
+
+test("denyCommands: PowerShell の断片は、パスとエスケープを壊さずに分ける", () => {
+  assert.ok(deniedCommand(["git clean *"], "", ["C:\\Program\` Files\\Git\\bin\\git.exe clean -fd"], "powershell"))
+  assert.ok(deniedCommand(["git clean *"], "", ["C:\\tools\\git.exe clean -fd"], "powershell"))
 })
 
 test("denyCommands: 引数が多くても照合は止まらない", () => {
@@ -276,6 +297,8 @@ test("denyCommands: 断片がないときは、意味を確実に決められる
 test("denyCommands: 実行ファイル名は大文字と小文字を区別せずに照合する", () => {
   assert.ok(deniedCommand(["Git clean *"], "", ["git clean -fd"]))
   assert.ok(deniedCommand(["git clean *"], "", ["/usr/bin/GIT clean -fd"]))
+  // 先頭の * が0個に一致して、実行ファイル名と照合する場合も同じ。
+  assert.ok(deniedCommand(["* TOOL inspect"], "", ["tool inspect"]))
 })
 
 test("denyCommands: 除外は書いた順で、最後に一致したもので決まる", () => {
