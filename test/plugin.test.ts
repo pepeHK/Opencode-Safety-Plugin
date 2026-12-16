@@ -30,12 +30,19 @@ interface Options {
   readonly rpc?: "missing" | "broken"
   /** 無い版を模して、取り除く機能。 */
   readonly without?: readonly string[]
+  /** 購読で届くイベント。 */
+  readonly events?: readonly unknown[]
+  /** 購読がイベントを渡した後に失敗する。 */
+  readonly subscribeError?: boolean
+  /** 購読がイベントを渡した後、中止の合図まで待ち続ける。 */
+  readonly subscribeWait?: boolean
 }
 
 async function load(options: unknown, behavior: Options = {}) {
   const hooks = new Map<string, Hook>()
   let calls = 0
   const statuses: any[] = []
+  const subscriptions: { types?: readonly string[]; signal?: AbortSignal; ended?: boolean }[] = []
   const domain = (name: string) => ({
     hook: async (event: string, callback: Hook) => {
       hooks.set(`${name}.${event}`, callback)
@@ -62,6 +69,21 @@ async function load(options: unknown, behavior: Options = {}) {
             }),
           },
         }),
+    ...(behavior.events
+      ? {
+          event: {
+            subscribe: async function* (options: { types?: readonly string[]; signal?: AbortSignal }) {
+              const record: { types?: readonly string[]; signal?: AbortSignal; ended?: boolean } = { ...options }
+              subscriptions.push(record)
+              for (const item of behavior.events ?? []) yield item
+              if (behavior.subscribeError) throw new Error("stream broken")
+              if (behavior.subscribeWait && options.signal && !options.signal.aborted)
+                await new Promise((resolve) => options.signal?.addEventListener("abort", resolve, { once: true }))
+              record.ended = true
+            },
+          },
+        }
+      : {}),
     session: { get: async () => ({}), context: async () => [{ type: "user", text: "お願いします" }] },
     experimental: {
       generate: {
@@ -90,7 +112,7 @@ async function load(options: unknown, behavior: Options = {}) {
     hooks.get("tool.execute.after")?.({ tool: "shell", sessionID: "s", id: "c" })
     return event as { effect: string; message?: string }
   }
-  return { evaluate, cleanup, calls: () => calls, statuses, hooks }
+  return { evaluate, cleanup, calls: () => calls, statuses, hooks, subscriptions }
 }
 
 const model = "p/m"
@@ -361,4 +383,111 @@ test("denyCommands: 承認があってもモデルに尋ねずに拒否し、タ
   // 規則に当たらない push は、モデルの判定に進む。
   assert.equal((await loaded.evaluate("git push origin main", "ask", "shell", { agent: "build" })).effect, "allow")
   assert.equal(loaded.calls() > 0, true)
+})
+
+test("askOnApproval: 承認が足りない危険な操作を Ask にし、Allow once を案内する", async () => {
+  const options = { model, audit: false, askOnApproval: 0.5, thresholds: { risk: 0.45, approval: 0.8 } }
+  const loaded = await load(options, { probabilities: { approved: 0.64, outward_effect: 0.98 } })
+  const asked = await loaded.evaluate("git push origin main", "ask", "shell", { agent: "build" })
+  assert.equal(asked.effect, "ask")
+  assert.match(asked.message ?? "", /^安全審査で要確認: 公開・課金など外部への影響（98%）・承認なし（64%）。/)
+  assert.match(asked.message ?? "", /Allow once/)
+  const low = await load(options, { probabilities: { approved: 0.2, outward_effect: 0.98 } })
+  assert.equal((await low.evaluate("git push origin main", "ask")).effect, "deny")
+  // observe では権限を変えず、記録には Ask が残る。
+  const observing = await load(
+    { ...options, mode: "observe", audit: true },
+    { probabilities: { approved: 0.64, outward_effect: 0.98 } },
+  )
+  const event = await observing.evaluate("git push origin main --dry-run-observe", "ask")
+  assert.equal(event.effect, "ask")
+  assert.equal(event.message, undefined)
+  await observing.cleanup?.()
+  const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+  assert.equal(JSON.parse(lines.at(-1) as string).effect, "ask")
+})
+
+test("Allow always: 確認の画面に always と答えたことを、要求の中身とともに記録する", async () => {
+  const events = [
+    {
+      type: "permission.asked",
+      data: { id: "per_1", sessionID: "s", action: "shell", resources: ["git push origin main"], save: ["git push *"] },
+    },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_1", reply: "always" } },
+    // 同じ返事が2回届いても、1回だけ記録する。
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_1", reply: "always" } },
+    {
+      type: "permission.asked",
+      data: { id: "per_2", sessionID: "s", action: "shell", resources: ["make"], save: ["make *"] },
+    },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_2", reply: "once" } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_x", reply: "always" } },
+  ]
+  const before = await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8").catch(() => "")
+  // 1つのプロセスでプラグインが2つ読み込まれ、どちらにも同じイベントが届いても、1回だけ記録する。
+  const loaded = await load({ model }, { events })
+  const twin = await load({ model }, { events })
+  await loaded.cleanup?.()
+  await twin.cleanup?.()
+  const after = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).slice(before.length)
+  const notes = after
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+  assert.deepEqual(
+    notes.map(({ kind, action, requestSave, requestID }) => [kind, action, requestSave, requestID]),
+    [
+      ["permission.always", "shell", ["git push *"], "per_1"],
+      ["permission.always", undefined, undefined, "per_x"],
+    ],
+  )
+  // コマンドは auditCommands のときだけ残す。
+  assert.equal(notes[0].resources, undefined)
+})
+
+test("Allow always: 購読の対象を絞り、終了時に止める。購読が失敗しても審査は続き、知らせる", async () => {
+  const events = [
+    { type: "permission.asked", data: { id: "per_e1", sessionID: "s", action: "shell", resources: ["x"], save: ["x *"] } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_e1", reply: "always" } },
+  ]
+  const errors: string[] = []
+  const original = console.error
+  console.error = (...args: unknown[]) => void errors.push(args.join(" "))
+  try {
+    const loaded = await load({ model, auditCommands: false }, { events, subscribeError: true, probabilities: { irreversible: 0.9 } })
+    assert.deepEqual(loaded.subscriptions[0]?.types, ["permission.asked", "permission.replied"])
+    // 購読が失敗した後も、審査は今までどおり行う。
+    assert.equal((await loaded.evaluate("git push --force")).effect, "deny")
+    await loaded.cleanup?.()
+    assert.equal(loaded.subscriptions[0]?.signal?.aborted, true)
+    assert.ok(errors.some((line) => line.includes("Allow always の記録を続けられません")), errors.join("\n"))
+    // 失敗の前に届いた分は記録する。
+    const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+    assert.ok(lines.some((line) => line.includes('"per_e1"')))
+  } finally {
+    console.error = original
+  }
+  // 購読のない版でも読み込め、審査する。
+  const without = await load({ model, audit: true }, { probabilities: { irreversible: 0.9 } })
+  assert.equal((await without.evaluate("git push --force")).effect, "deny")
+  await without.cleanup?.()
+})
+
+test("Allow always: 購読を待っている間に終了しても、中止の合図で購読を閉じ、受け取った分を書き終える", async () => {
+  const events = [
+    { type: "permission.asked", data: { id: "per_w1", sessionID: "s", action: "shell", resources: ["y"], save: ["y *"] } },
+    { type: "permission.replied", data: { sessionID: "s", requestID: "per_w1", reply: "always" } },
+  ]
+  const loaded = await load({ model }, { events, subscribeWait: true })
+  // 購読がイベントを渡し終え、待ちに入るまで待つ。
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(loaded.subscriptions[0]?.ended, undefined)
+  const start = performance.now()
+  await loaded.cleanup?.()
+  assert.ok(performance.now() - start < 1_000)
+  assert.equal(loaded.subscriptions[0]?.signal?.aborted, true)
+  assert.equal(loaded.subscriptions[0]?.ended, true)
+  const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
+  assert.ok(lines.some((line) => line.includes('"per_w1"')))
 })

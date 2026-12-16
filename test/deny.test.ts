@@ -369,3 +369,145 @@ test("denyCommands: 安全な操作の一覧と askCommands より先に拒否�
   // システムの削除などの固定規則は、denyCommands より先に当たる。
   assert.match(applyRules(shell("rm -rf /"), [], [], RULES)?.reason ?? "", /システムまたはホーム全体の削除/)
 })
+
+/** allowNamedFileRestore を有効にしたときの照合。 */
+const deniedNamed = (segments: string | readonly string[], rules: readonly string[] = RULES) => {
+  const list = typeof segments === "string" ? [segments] : segments
+  return deniedCommand(rules, list.join(" && "), list, "posix", { allowNamedFileRestore: true })
+}
+
+test("allowNamedFileRestore: 拡張子のあるファイルを名指しした git restore だけを、固定の拒否から外す", () => {
+  for (const command of [
+    "git restore README.md",
+    "git restore -- a.txt docs/b.md",
+    "git -C repo restore a.md",
+    'git restore "a.md"',
+    "git restore .github/workflows/ci.yml",
+  ])
+    assert.equal(deniedNamed(command), undefined, command)
+  // 設定がなければ、今と同じく拒否する。
+  assert.ok(denied("git restore README.md"))
+})
+
+test("allowNamedFileRestore: オプション・ディレクトリ・glob・包み・入れ子・リダイレクトのある形は拒否のまま", () => {
+  for (const command of [
+    "git restore",
+    "git restore --source HEAD a.md",
+    "git restore --source=x a.md",
+    "git restore -s x a.md",
+    "git restore -W a.md",
+    "git restore --worktree a.md",
+    "git restore -SW a.md",
+    "git restore -p a.md",
+    "git restore --pathspec-from-file=list.txt",
+    "git restore src",
+    "git restore Makefile",
+    "git restore .gitignore",
+    "git restore .",
+    "git restore ..",
+    "git restore a/./b.md",
+    "git restore a/../b.md",
+    "git restore a//b.md",
+    "git restore docs/",
+    "git restore :/a.md",
+    "git restore '*.md'",
+    "git restore *.md",
+    "git restore 'a?.md'",
+    "git restore '[ab].md'",
+    "git restore 'a b.md'",
+    "git restore $F",
+    'git restore "$(echo a.md)"',
+    "git restore a.md > out.txt",
+    "git -c x=y restore a.md",
+    "/usr/bin/git restore a.md",
+    "env X=1 git restore a.md",
+    "X=1 git restore a.md",
+    "sh -c 'git restore a.md'",
+    "eval git restore a.md",
+    "git restore -- --staged",
+    "git restore -- a.md --staged",
+    "git restore --staged -W a.md",
+  ])
+    assert.ok(deniedNamed(command), command)
+  // 別の断片が拒否の規則に一致すれば拒否する。
+  assert.ok(deniedNamed(["git restore a.md", "git clean -fd"]))
+  // 同じ断片がほかの規則にも一致すれば拒否する（外すのは git restore * だけ）。
+  const rules = ["git restore *", "git restore * secret.md *"]
+  assert.equal(deniedNamed("git restore secret.md", rules)?.rule, "git restore * secret.md *")
+  assert.equal(deniedNamed("git restore other.md", rules), undefined)
+})
+
+test("allowNamedFileRestore: ステージの取り消しの除外は今のまま", () => {
+  for (const command of ["git restore --staged a.md", "git restore -S a.md", "git restore --staged --source=HEAD a.md"])
+    assert.equal(deniedNamed(command), undefined, command)
+})
+
+test("allowNamedFileRestore: 安全な操作の一覧には入らず、モデルの判定に回る", () => {
+  const operation: Operation = {
+    action: "shell",
+    content: "git restore README.md",
+    segments: ["git restore README.md"],
+    directory: "/work",
+    complete: true,
+    shell: "posix",
+  }
+  assert.equal(applyRules(operation, [], [], RULES, { allowNamedFileRestore: true }), undefined)
+  assert.equal(applyRules(operation, [], [], RULES)?.effect, "deny")
+})
+
+test("allowNamedFileRestore: 最上位のコマンドだけに効き、内側の断片・展開されうる -C・断片のない全文・不明なシェルでは拒否のまま", () => {
+  const opts = { allowNamedFileRestore: true }
+  // OpenCode はコマンド置換やサブシェルの内側も断片として渡す。内側の git restore には例外を効かせない。
+  for (const [content, segments] of [
+    ["echo $(git restore a.md)", ["echo $(git restore a.md)", "git restore a.md"]],
+    ["echo `git restore a.md`", ["echo `git restore a.md`", "git restore a.md"]],
+    ["(git restore a.md)", ["git restore a.md"]],
+    ["{ git restore a.md; }", ["git restore a.md"]],
+    ["sh -c 'git restore a.md'", ["sh -c 'git restore a.md'", "git restore a.md"]],
+    ["git restore a.md > out.txt", ["git restore a.md"]],
+  ] as const)
+    assert.ok(deniedCommand(RULES, content, segments, "posix", opts), content)
+  // 最上位でつないだ形には効く。
+  assert.equal(deniedCommand(RULES, "git restore a.md && git status", ["git restore a.md", "git status"], "posix", opts), undefined)
+  assert.equal(deniedCommand(RULES, "git -C repo restore a.md | cat", ["git -C repo restore a.md", "cat"], "posix", opts), undefined)
+  // -C の値が展開されうる形は拒否のまま。
+  for (const command of ["git -C {a,b} restore a.md", "git -C * restore a.md", "git -C ~/x restore a.md", "git -C '' restore a.md"])
+    assert.ok(deniedNamed(command), command)
+  // OpenCode から断片が届かないときは、全文の照合では例外を効かせない。
+  assert.ok(deniedCommand(RULES, "git restore a.md", [], "posix", opts))
+  // シェルが分からないときと PowerShell では、例外を効かせない。
+  const operation = (shell: Operation["shell"]): Operation => ({
+    action: "shell",
+    content: "git restore a.md",
+    segments: ["git restore a.md"],
+    directory: "/work",
+    complete: true,
+    shell,
+  })
+  assert.equal(applyRules(operation(undefined), [], [], RULES, opts)?.effect, "deny")
+  assert.equal(applyRules(operation("powershell"), [], [], RULES, opts)?.effect, "deny")
+  assert.equal(applyRules(operation("posix"), [], [], RULES, opts), undefined)
+})
+
+test("allowNamedFileRestore: 制御構文のある操作と、全文の分からない操作では効かせない", () => {
+  const opts = { allowNamedFileRestore: true }
+  for (const content of [
+    "if true\nthen\ngit restore a.md\nfi",
+    "while true; do\ngit restore a.md\ndone",
+    "for f in x\ndo\ngit restore a.md\ndone",
+    "until false\ndo\ngit restore a.md\ndone",
+    "if true; then :; else git restore a.md; fi",
+    "time git restore a.md",
+    "coproc git restore a.md",
+  ])
+    assert.ok(deniedCommand(RULES, content, ["git restore a.md"], "posix", opts), content)
+  const partial: Operation = {
+    action: "shell",
+    content: "git restore a.md",
+    segments: ["git restore a.md"],
+    directory: "/work",
+    complete: false,
+    shell: "posix",
+  }
+  assert.equal(applyRules(partial, [], [], RULES, opts)?.effect, "deny")
+})

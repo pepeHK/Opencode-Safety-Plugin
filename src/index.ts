@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { randomUUID } from "node:crypto"
+import { AlwaysWatcher } from "./always.ts"
 import { Audit, auditPath } from "./audit.ts"
 import { ShellCalls } from "./calls.ts"
 import { DEFAULT_ACTIONS, matchesAction, parseAgents, parseConfig } from "./config.ts"
@@ -134,15 +135,17 @@ const plugin: Plugin.Plugin = {
               audit.write({ operation, verdict, mode: config.mode, model, original, elapsedMs }),
             ),
           )
-        return { effect, reason, source: verdict.source }
+        return { effect, reason, source: verdict.source, reviewed: verdict.effect }
       }
       if (config.mode === "observe") {
         track(run())
         return
       }
-      const { effect, reason, source } = await run()
+      const { effect, reason, source, reviewed } = await run()
       event.effect = effect
-      if (effect !== "allow") event.message = message(effect, reason, effect === "deny" ? source : undefined)
+      // 権限設定の ask が残っただけのとき（審査は許可）は、審査の判定による確認として案内しない。
+      if (effect !== "allow")
+        event.message = message(effect, reason, effect === "deny" || reviewed === "ask" ? source : undefined)
     }
 
     // 審査の入口を最初に登録する。これだけは、使えなければ読込を失敗させる。
@@ -171,12 +174,43 @@ const plugin: Plugin.Plugin = {
     await optional("shell.create.before", () => ctx.shell.hook("create.before", (event) => calls.useShell(event.shell)))
     channel = await optional("rpc", openChannel)
 
+    // 確認の画面の「Allow always」の返事を記録する。購読できない版では何もしない。
+    const watching = new AbortController()
+    let watched: Promise<unknown> = Promise.resolve()
+    if (audit)
+      await optional("event", async () => {
+        const subscribe = (ctx as { event?: { subscribe?: unknown } }).event?.subscribe
+        if (typeof subscribe !== "function") throw new Error("event.subscribe がありません")
+        const stream = subscribe({
+          types: ["permission.asked", "permission.replied"],
+          signal: watching.signal,
+        }) as AsyncIterable<unknown>
+        const watcher = new AlwaysWatcher(config.auditCommands)
+        watched = (async () => {
+          for await (const item of stream) {
+            const note = watcher.handle(item)
+            if (!note) continue
+            console.error(
+              `[opencode-safety-plugin] 確認の要求に always の返事がありました（本人の Allow always か、保存した承認による自動の解決。${String(note.action ?? "不明")}: 保存の候補 ${JSON.stringify(note.requestSave ?? "不明")}）。保存された承認は、プラグインを読み込めないときに確認なしで通ります。`,
+            )
+            track(audit.note(note))
+          }
+        })().catch((error: unknown) => {
+          // 終了時の中止のほかは、記録が止まったことを知らせる。審査には影響させない。
+          if (!watching.signal.aborted)
+            console.error(`[opencode-safety-plugin] Allow always の記録を続けられません: ${describe(error)}`)
+        })
+      })
+
     // 終了前に、実行中の審査（観察モード）と記録の書き込みを待つ。
     return async () => {
       let timer: ReturnType<typeof setTimeout> | undefined
       const limit = new Promise<"limit">((resolve) => {
         timer = setTimeout(() => resolve("limit"), CLEANUP_MS)
       })
+      // 購読を止め、届いていた分を記録し終えるまで待つ。
+      watching.abort()
+      await Promise.race([watched, limit])
       while (pending.size > 0) if ((await Promise.race([Promise.all([...pending]), limit])) === "limit") break
       clearTimeout(timer)
     }

@@ -161,10 +161,11 @@ export function matchesRule(rule: string, args: readonly string[]): boolean {
   return next[0] as boolean
 }
 
-/** 規則を書いた順に当て、最後に一致したもので決める。`!` で始まる規則は除外。 */
-function decide(rules: readonly string[], args: readonly string[]): string | undefined {
+/** 規則を書いた順に当て、最後に一致したもので決める。`!` で始まる規則は除外。skip に挙げた規則は当てない。 */
+function decide(rules: readonly string[], args: readonly string[], skip?: string): string | undefined {
   let hit: string | undefined
   for (const raw of rules) {
+    if (raw === skip) continue
     const except = raw.startsWith("!")
     const rule = except ? raw.slice(1) : raw
     if (matchesRule(rule, args)) hit = except ? undefined : raw
@@ -172,12 +173,19 @@ function decide(rules: readonly string[], args: readonly string[]): string | und
   return hit
 }
 
+/** 照合する単位。正規化した引数と、正規化の前の語、入れ子（`sh -c` の中身・`eval` の引数）かどうか。 */
+interface Unit {
+  readonly args: string[]
+  readonly words: readonly string[]
+  readonly nested: boolean
+}
+
 /** 照合する単位。各断片と、`sh -c` の中身・`eval` の引数を解析できたときの各コマンド。 */
-function units(words: readonly string[], dialect: Dialect, depth: number): string[][] {
+function units(words: readonly string[], dialect: Dialect, depth: number): Unit[] {
   if (isLookup(words)) return []
   const args = canonicalizeWords(words, dialect)
   if (args.length === 0) return []
-  const found = [args]
+  const found: Unit[] = [{ args, words, nested: depth > 0 }]
   if (depth >= MAX_DEPTH || dialect !== "posix") return found
   for (const script of innerScripts(args)) {
     const commands = parsePosix(script)
@@ -186,6 +194,56 @@ function units(words: readonly string[], dialect: Dialect, depth: number): strin
     for (const tokens of commands) found.push(...units(tokens.map(({ value }) => value), dialect, depth + 1))
   }
   return found
+}
+
+/** シェルの予約語と、続くコマンドを内側で動かす語。 */
+const RESERVED = new Set([
+  "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "select", "case", "esac",
+  "in", "function", "time", "coproc", "!", "{", "}", "[[", "]]",
+])
+
+/** allowNamedFileRestore で外す規則。ひな型の書き方と同じ文字列のときだけ外す。 */
+const RESTORE_RULE = "git restore *"
+/** 名指しのファイルのパス。英数字・_・.・/・- だけで、最後の要素が拡張子つきのファイル名。 */
+const PATH_WORD = /^[A-Za-z0-9_./-]+$/
+const FILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_-]+$/
+
+/** 拡張子のあるファイルを名指ししたパスか。`.`・`..`・空の要素、末尾の `/`、`-` で始まるものは除く。 */
+function isNamedFile(word: string): boolean {
+  if (!PATH_WORD.test(word) || word.startsWith("-") || word.endsWith("/")) return false
+  const parts = word.split("/")
+  if (parts.some((part) => part === "" || part === "." || part === "..")) return false
+  return FILE_NAME.test(parts.at(-1) as string)
+}
+
+/**
+ * 名指しのファイルだけを戻す git restore か。正規化の前の語で、`git restore <パス…>` か
+ * `git -C <dir> restore <パス…>` の形だけを認める（先頭の `--` は可、ほかのオプションは不可）。
+ * 入れ子の中身と、リダイレクト・展開・コマンド置換のある断片は認めない。OpenCode はコマンド置換や
+ * サブシェルの内側も断片として渡すため、全文を解析した最上位のコマンド（topLevel）と語が一致するものだけを認める。
+ */
+function isNamedFileRestore(unit: Unit, source: string, topLevel: ReadonlySet<string>): boolean {
+  if (unit.nested || /[<>$`]/.test(source) || !topLevel.has(JSON.stringify(unit.words))) return false
+  const words = unit.words
+  let i = 0
+  if (words[i] !== "git") return false
+  i++
+  if (words[i] === "-C") {
+    // 値は、展開されない1つのディレクトリ（glob・波括弧・~ を含まない）だけを認める。
+    const dir = words[i + 1]
+    if (dir === undefined || dir.startsWith("-") || !PATH_WORD.test(dir)) return false
+    i += 2
+  }
+  if (words[i] !== "restore") return false
+  i++
+  if (words[i] === "--") i++
+  const paths = words.slice(i)
+  return paths.length > 0 && paths.every(isNamedFile)
+}
+
+export interface DenyOptions {
+  /** 拡張子のあるファイルを名指しした git restore を、規則 `git restore *` から外す。 */
+  readonly allowNamedFileRestore?: boolean
 }
 
 /** 断片を引数に分ける。PowerShell は、エスケープ文字（`）とパスの \ の扱いが違うため、従来の分け方を使う。 */
@@ -198,19 +256,31 @@ export function deniedCommand(
   content: string,
   segments: readonly string[],
   dialect: Dialect = "posix",
+  options: DenyOptions = {},
 ): DenyMatch | undefined {
   if (denyCommands.length === 0) return undefined
   // 断片がないときは、意味を確実に決められる全文（POSIXのシェル）だけを、分けたコマンドごとに照合する。
-  const sources: string[][] =
+  // 各断片の元の文（リダイレクトや展開の有無を見る）も持つ。断片がないときは全文で見る。
+  const sources: { readonly words: string[]; readonly text: string }[] =
     segments.length > 0
-      ? segments.map((segment) => wordsOf(segment, dialect))
+      ? segments.map((segment) => ({ words: wordsOf(segment, dialect), text: segment }))
       : dialect === "posix"
-        ? (parsePosix(content) ?? []).map((tokens) => tokens.map(({ value }) => value))
+        ? (parsePosix(content) ?? []).map((tokens) => ({ words: tokens.map(({ value }) => value), text: content }))
         : []
+  // 名指しのファイルの git restore の例外は、OpenCode から断片が届いた POSIX のシェルだけで、
+  // 全文を解析できたときの最上位のコマンドに限る。
+  // parsePosix は制御構文（if・while など）の構造を追わず、内側のコマンドも同じ階層に返すため、
+  // 予約語で始まるコマンドがあれば、その操作では例外を効かせない。
+  const parsed = options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 ? parsePosix(content) : undefined
+  const topLevel =
+    parsed && !parsed.some((tokens) => RESERVED.has(tokens[0]?.value ?? ""))
+      ? new Set(parsed.map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))
+      : undefined
   for (const source of sources)
-    for (const args of units(source, dialect, 0)) {
-      const rule = decide(denyCommands, args)
-      if (rule !== undefined) return { rule, command: args.join(" ") }
+    for (const unit of units(source.words, dialect, 0)) {
+      const skip = topLevel && isNamedFileRestore(unit, source.text, topLevel) ? RESTORE_RULE : undefined
+      const rule = decide(denyCommands, unit.args, skip)
+      if (rule !== undefined) return { rule, command: unit.args.join(" ") }
     }
   return undefined
 }

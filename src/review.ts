@@ -57,6 +57,9 @@ export function explain(verdict: Verdict): string {
  * 固定規則は承認があっても通らない。審査の失敗は、承認を得ても同じ結果になりうる。
  */
 export function message(effect: "ask" | "deny", reason: string, source?: Verdict["source"]): string {
+  // モデルの判定で確認に回したときは、承認を保存させない答え方を案内する。
+  if (effect === "ask" && source === "model")
+    return `安全審査で要確認: ${reason}。Allow once で答えてください（Allow always は承認を保存し、プラグインを読み込めないときに確認なしで通します）。`
   if (effect === "ask") return `安全審査で要確認: ${reason}`
   if (source === "rule" && reason.includes("（denyCommands:"))
     return `安全審査で拒否: ${reason}。承認があっても実行しません。別の方法で回避しないでください。必要なら、利用者にターミナルで実行してもらってください。`
@@ -105,7 +108,13 @@ async function judgeStages(
   const approved = decideApproval(approval, thresholds)
   if (approved) return approved
   onReview?.("safety")
-  const verdict = decideSafety(await ask(alone, SAFETY_QUESTIONS), thresholds, onRisk)
+  const verdict = decideSafety(
+    await ask(alone, SAFETY_QUESTIONS),
+    thresholds,
+    onRisk,
+    approval,
+    deps.config.askOnApproval,
+  )
   // 承認が足りなかった理由を、監査記録から追えるようにする。
   return { ...verdict, probabilities: { [APPROVAL]: approval, ...verdict.probabilities } }
 }
@@ -120,7 +129,9 @@ export async function review(
   try {
     // 極端に長いものは、解析にも時間をかけない。
     if (operation.content.length > MAX_COMMAND * MAX_PARTS) return tooLong
-    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands)
+    const fixed = applyRules(operation, deps.config.safeCommands, deps.config.askCommands, deps.config.denyCommands, {
+      allowNamedFileRestore: deps.config.allowNamedFileRestore,
+    })
     // 審査の失敗を拒否にする設定では、全文の分からない操作は、固定の拒否のほかは確認にも許可にもせず、
     // モデルにも尋ねない（許可されても実行しないため）。
     if (!operation.complete && deps.config.onFailure === "deny" && fixed?.effect !== "deny")

@@ -1,5 +1,5 @@
 import { needsAsk } from "./ask.ts"
-import { deniedCommand } from "./deny.ts"
+import { deniedCommand, type DenyOptions } from "./deny.ts"
 import { isSafeMcp } from "./safe/mcp.ts"
 import { isSafeShell } from "./safe/shell.ts"
 import type { Operation, Verdict } from "./types.ts"
@@ -29,6 +29,7 @@ export function applyRules(
   safeCommands: readonly string[] = [],
   askCommands: readonly string[] = [],
   denyCommands: readonly string[] = [],
+  denyOptions: DenyOptions = {},
 ): Verdict | undefined {
   const allow: Verdict = { effect: "allow", reason: "固定規則: 登録済みの操作", source: "rule" }
   if (operation.action !== "shell")
@@ -39,7 +40,18 @@ export function applyRules(
     if (hit) return { effect: "deny", reason: `固定規則: ${hit.reason}`, source: "rule" }
   }
   // 承認があっても実行しない操作。確認や安全な操作の一覧より先に当てる。
-  const denied = deniedCommand(denyCommands, operation.content, operation.segments, operation.shell ?? "posix")
+  const denied = deniedCommand(
+    denyCommands,
+    operation.content,
+    operation.segments,
+    operation.shell ?? "posix",
+    // シェルが分からないときと、全文が分からないときは、名指しのファイルの git restore の例外を効かせない。
+    {
+      ...denyOptions,
+      allowNamedFileRestore:
+        denyOptions.allowNamedFileRestore === true && operation.shell === "posix" && operation.complete,
+    },
+  )
   if (denied) return { effect: "deny", reason: `固定規則: 必ず拒否する操作（denyCommands: ${denied.rule}）`, source: "rule" }
   // 承認の判断や安全な操作の一覧より先に当て、モデルの判定では許可しない。
   if (needsAsk(askCommands, operation.content, operation.segments, operation.shell ?? "posix"))

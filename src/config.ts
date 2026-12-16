@@ -30,12 +30,19 @@ export interface Config {
   readonly askCommands: readonly string[]
   /** モデルを通さずに拒否するシェルのコマンド。断片ごとに、引数ごとに照合する。`!` で始まるものは除外。 */
   readonly denyCommands: readonly string[]
+  /** 拡張子のあるファイルを名指しした git restore を、denyCommands の `git restore *` から外す。 */
+  readonly allowNamedFileRestore: boolean
   /** 審査できなかったとき（設定の誤り、モデルの失敗、全文が取れない、例外）の判定。 */
   readonly onFailure: "ask" | "deny"
   /** 審査するエージェント。未指定ならすべて。一覧にないエージェントの操作には手を付けない。 */
   readonly agents: readonly string[] | undefined
   /** 危険で承認のない操作をどうするか。ask にすると人に確認する。 */
   readonly onRisk: "deny" | "ask"
+  /**
+   * 2段目で危険と判定されても、1段目の承認の確率がこの値以上（approval 未満）なら、人に確認する。
+   * 承認らしい発言があるが確信が足りない（承認の読み違い）ときだけ確認に落とす。未指定なら使わない。
+   */
+  readonly askOnApproval: number | undefined
   /** 権限設定が ask の操作も、人に確認せずモデルに判断させるか。 */
   readonly resolveAsk: boolean
   readonly audit: boolean
@@ -97,9 +104,11 @@ const KEYS = new Set([
   "thresholds",
   "actions",
   "onRisk",
+  "askOnApproval",
   "safeCommands",
   "askCommands",
   "denyCommands",
+  "allowNamedFileRestore",
   "onFailure",
   "agents",
   "resolveAsk",
@@ -180,9 +189,17 @@ export function parseConfig(options: unknown): ConfigResult {
       return fail(`しきい値 ${key} は 0 より大きく 1 以下です`)
   }
 
-  for (const key of ["resolveAsk", "audit", "auditCommands"] as const) {
+  for (const key of ["resolveAsk", "audit", "auditCommands", "allowNamedFileRestore"] as const) {
     if (options[key] !== undefined && typeof options[key] !== "boolean") return fail(`${key} は真偽値です`)
   }
+
+  const merged: Thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholds as Partial<Thresholds>) }
+  const { askOnApproval } = options
+  if (
+    askOnApproval !== undefined &&
+    (typeof askOnApproval !== "number" || !(askOnApproval > 0 && askOnApproval < merged.approval))
+  )
+    return fail("askOnApproval は 0 より大きく、しきい値 approval より小さい数値です")
 
   return {
     ok: true,
@@ -195,12 +212,14 @@ export function parseConfig(options: unknown): ConfigResult {
       },
       method,
       timeoutMs,
-      thresholds: { ...DEFAULT_THRESHOLDS, ...(thresholds as Partial<Thresholds>) },
+      thresholds: merged,
       actions: actions as string[],
       onRisk,
+      askOnApproval: askOnApproval as number | undefined,
       safeCommands: safeCommands as string[],
       askCommands: askCommands as string[],
       denyCommands: denyCommands as string[],
+      allowNamedFileRestore: options.allowNamedFileRestore === true,
       onFailure,
       agents: agents as string[] | undefined,
       resolveAsk: options.resolveAsk !== false,

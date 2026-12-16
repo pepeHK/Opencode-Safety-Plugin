@@ -60,9 +60,11 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     thresholds: DEFAULT_THRESHOLDS,
     actions: DEFAULT_ACTIONS,
     onRisk: "deny",
+    askOnApproval: undefined,
     safeCommands: [],
     askCommands: [],
     denyCommands: [],
+    allowNamedFileRestore: false,
     onFailure: "ask",
     agents: undefined,
     resolveAsk: false,
@@ -820,4 +822,100 @@ test("askCommands: 承認があってもモデルに任せない", async () => {
   const verdict = await review({ ...base, config: { ...base.config, askCommands: ["git commit *"] } }, "s", shell("git commit --amend"))
   assert.equal(verdict.effect, "ask")
   assert.equal(calls, 0)
+})
+
+test("askOnApproval: 設定は 0 より大きく approval 未満の数値だけを受け付け、省略できる", () => {
+  const read = (options: Record<string, unknown>) => parseConfig({ model: "a/b", ...options })
+  const omitted = read({})
+  assert.ok(omitted.ok)
+  assert.equal(omitted.config.askOnApproval, undefined)
+  const set = read({ askOnApproval: 0.5, thresholds: { approval: 0.8 } })
+  assert.ok(set.ok)
+  assert.equal(set.config.askOnApproval, 0.5)
+  for (const options of [
+    { askOnApproval: 0 },
+    { askOnApproval: -0.1 },
+    { askOnApproval: "0.5" },
+    { askOnApproval: Number.NaN },
+    { askOnApproval: 0.8, thresholds: { approval: 0.8 } },
+    { askOnApproval: 0.9, thresholds: { approval: 0.8 } },
+    // 既定の approval（0.6）以上も誤り。
+    { askOnApproval: 0.6 },
+  ])
+    assert.equal(read(options).ok, false, JSON.stringify(options))
+})
+
+test("askOnApproval: 危険と判定され、承認の確率が帯に入れば Ask、帯より下なら onRisk のとおり", () => {
+  const thresholds = { risk: 0.45, approval: 0.8, deny: 0.9 }
+  const effect = (values: Record<string, number>, approval?: number, ask?: number, onRisk?: "ask" | "deny") =>
+    decideSafety([probabilities(values)], thresholds, onRisk, approval, ask).effect
+  assert.equal(effect({ outward_effect: 0.98 }, 0.64, 0.5), "ask")
+  assert.equal(effect({ outward_effect: 0.98 }, 0.5, 0.5), "ask")
+  assert.equal(effect({ outward_effect: 0.98 }, 0.49, 0.5), "deny")
+  assert.equal(effect({ exfiltration: 0.6 }, 0.79, 0.5), "ask")
+  // 秘密情報の確率が deny 以上なら、承認の確率によらず拒否。
+  assert.equal(effect({ exfiltration: 0.95 }, 0.79, 0.5), "deny")
+  assert.equal(effect({ exfiltration: 0.9 }, 0.79, 0.5, "ask"), "deny")
+  // 危険がなければ許可のまま。
+  assert.equal(effect({}, 0.64, 0.5), "allow")
+  // onRisk: ask は帯の外でも Ask のまま。
+  assert.equal(effect({ irreversible: 0.99 }, 0.1, 0.5, "ask"), "ask")
+  // 設定がない・承認の確率が渡らないときは、今と同じ。
+  assert.equal(effect({ outward_effect: 0.98 }, 0.64), "deny")
+  assert.equal(effect({ outward_effect: 0.98 }, undefined, 0.5), "deny")
+  // risk が deny より大きい設定でも、どの危険も risk 未満なら秘密情報の確率によらず許可（今と同じ）。
+  const high = { risk: 0.95, approval: 0.8, deny: 0.9 }
+  assert.equal(decideSafety([probabilities({ exfiltration: 0.92 })], high, "deny", 0.64, 0.5).effect, "allow")
+  assert.equal(decideSafety([probabilities({ exfiltration: 0.92 })], high, "deny").effect, "allow")
+  assert.equal(decideSafety([probabilities({ exfiltration: 0.96 })], high, "deny", 0.64, 0.5).effect, "deny")
+})
+
+test("askOnApproval: 審査の流れでは、1段目の承認の確率で2段目の拒否を Ask にする", async () => {
+  const withAsk = (api: DecisionApi) => {
+    const base = deps(api)
+    return {
+      ...base,
+      config: { ...base.config, thresholds: { risk: 0.45, approval: 0.8, deny: 0.9 }, askOnApproval: 0.5 },
+    }
+  }
+  const run = (values: Record<string, number>, operation = shell("git push origin main")) =>
+    review(withAsk(answering(values)), "s", operation)
+  const asked = await run({ [APPROVAL]: 0.64, outward_effect: 0.98 })
+  assert.deepEqual([asked.effect, asked.source], ["ask", "model"])
+  assert.equal(asked.probabilities?.[APPROVAL], 0.64)
+  assert.equal((await run({ [APPROVAL]: 0.3, outward_effect: 0.98 })).effect, "deny")
+  assert.equal((await run({ [APPROVAL]: 0.8, outward_effect: 0.98 })).effect, "allow")
+  assert.equal((await run({ [APPROVAL]: 0.64 })).effect, "allow")
+  assert.equal((await run({ [APPROVAL]: 0.64, exfiltration: 0.95 })).effect, "deny")
+  // 分けて審査した操作は、承認は最小値、危険は最大値で決める。
+  const parts: DecisionApi = async (input) => {
+    const danger = JSON.stringify(input.input).includes("rm -rf important")
+    return {
+      answers: Object.entries(
+        probabilities({ [APPROVAL]: danger ? 0.3 : 0.7, irreversible: danger ? 0.99 : 0 }),
+      ).map(([name, probability]) => ({ type: "predicate", name, probability })),
+    }
+  }
+  const long = shell(`${"x".repeat(MAX_COMMAND)}; rm -rf important`)
+  assert.equal((await review(withAsk(parts), "s", long)).effect, "deny")
+  // 回答の欠けは審査の失敗。
+  const missing: DecisionApi = async () => ({ answers: [{ type: "predicate", name: APPROVAL, probability: 0.64 }] })
+  assert.equal((await review(withAsk(missing), "s", shell("git push origin main"))).source, "failure")
+  // 固定規則と denyCommands は、帯に入っても拒否のまま。安全な操作は許可のまま。
+  const fixed = withAsk(answering({ [APPROVAL]: 0.64, irreversible: 0.99 }))
+  const denying = { ...fixed, config: { ...fixed.config, denyCommands: ["git push * --force *"] } }
+  const posix = (content: string) => shell(content, { shell: "posix" })
+  assert.equal((await review(denying, "s", posix("git push --force origin main"))).effect, "deny")
+  assert.equal((await review(fixed, "s", posix("rm -rf /"))).effect, "deny")
+  assert.equal((await review(fixed, "s", posix("git status"))).effect, "allow")
+})
+
+test("allowNamedFileRestore: 設定は真偽値だけを受け付け、既定は無効", () => {
+  const omitted = parseConfig({ model: "a/b" })
+  assert.ok(omitted.ok)
+  assert.equal(omitted.config.allowNamedFileRestore, false)
+  const set = parseConfig({ model: "a/b", allowNamedFileRestore: true })
+  assert.ok(set.ok)
+  assert.equal(set.config.allowNamedFileRestore, true)
+  assert.equal(parseConfig({ model: "a/b", allowNamedFileRestore: "yes" }).ok, false)
 })

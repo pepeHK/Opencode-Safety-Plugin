@@ -55,6 +55,13 @@ export class Audit {
     return this.#queue
   }
 
+  /** 審査の判定以外の出来事（Allow always の返事など）を記録する。 */
+  note(record: object): Promise<void> {
+    const line = JSON.stringify({ time: new Date().toISOString(), ...record })
+    this.#queue = this.#queue.then(() => this.#append(line)).catch(() => {})
+    return this.#queue
+  }
+
   async #append(line: string): Promise<void> {
     await mkdir(dirname(this.#path), { recursive: true })
     const size = await stat(this.#path).then(
