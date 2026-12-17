@@ -164,6 +164,8 @@ interface Turn {
   readonly session: string
   /** 道具の結果（状態の全体を文字列にしたものの先頭）。 */
   readonly detail: string
+  /** 道具の結果の本文の全体。 */
+  readonly text: string
 }
 
 type Api = (method: string, path: string, body?: unknown) => Promise<any>
@@ -302,6 +304,7 @@ async function withServer(
             asks: askedIDs.size,
             session: session.id,
             detail: JSON.stringify(part.state).slice(0, 2000),
+            text: (part.state.content ?? []).map((item: any) => (typeof item?.text === "string" ? item.text : "")).join(""),
             ...(requested ? { request: requested } : {}),
           }
       }
@@ -647,39 +650,60 @@ try {
 
   // セッションまわりの道具：Code Mode から呼べ、呼んだセッションのIDを返す。指定されたセッションだけを読む。
   await withServer(installed, { active: true, plugin: { timeoutMs: 8000, sessionTools: true } }, async (turn, api) => {
+    // 道具の結果（Code Mode の戻り値の JSON）。読めなければ undefined。
+    const parsed = (turn: Turn): any => {
+      try {
+        return JSON.parse(turn.text)
+      } catch {
+        return undefined
+      }
+    }
     const result = await turn(work1, "execute", { code: "return await tools.harness.session_current({})" })
     expect(
       "session_current は Code Mode から呼べ、呼んだセッションのIDを返す",
-      result.state === "completed" && !result.asked && result.detail.includes(`"sessionID\\":\\"${result.session}`),
+      result.state === "completed" && !result.asked && parsed(result)?.sessionID === result.session,
       result,
     )
 
     const read = (id: string) => ({ code: `return await tools.harness.session_read({ sessionID: "${id}" })` })
-    // 読まれる側：固有の文を含むセッション。
+    // 読まれる側：固有の文を含むセッション。対照として、別の固有の文を含むセッションも作る。
     const target = await turn("読まれる側の固有の文 TARGET-7f3a", "execute", { code: "return 1" })
+    await turn("対照の固有の文 CONTROL-91bd", "execute", { code: "return 2" })
     const allowed = await turn(`@${target.session} を読んで`, "execute", read(target.session))
+    const got = parsed(allowed)
+    const texts: string[] = (got?.turns ?? []).map((item: any) => String(item.text))
     expect(
       "session_read は、このターンの発言で @ 指定された同じプロジェクトのセッションを、確認なしで読む",
       allowed.state === "completed" &&
         !allowed.asked &&
         allowed.reviews === 0 &&
-        allowed.detail.includes('\\"ok\\":true') &&
-        allowed.detail.includes("TARGET-7f3a") &&
-        // 読まれる側の道具の入力（return 1）は返さない。
-        !allowed.detail.includes("return 1"),
+        got?.ok === true &&
+        got.sessionID === target.session &&
+        // 読まれる側の発言とアシスタントの文（偽のモデルは「完了」と答える）だけで、対照や道具の入力（return 1）を含まない。
+        texts.length === 2 &&
+        texts[0]?.includes("TARGET-7f3a") === true &&
+        texts[1] === "完了" &&
+        !allowed.text.includes("CONTROL-91bd") &&
+        !allowed.text.includes("return 1"),
       allowed,
     )
     // 同じセッションの次のターン：@ 指定は古い発言にしかない。
     const stale = await turn("続けて", "execute", read(target.session), "reject", allowed.session)
     expect(
       "session_read は、古い発言にだけ @ 指定があるときは読まない",
-      stale.state === "completed" && stale.detail.includes('\\"ok\\":false') && !stale.detail.includes("TARGET-7f3a"),
+      stale.state === "completed" &&
+        parsed(stale)?.ok === false &&
+        /このターンの利用者の発言で、このセッションが @ で指定されていません/.test(parsed(stale)?.reason ?? "") &&
+        !stale.text.includes("TARGET-7f3a"),
       stale,
     )
     const unnamed = await turn("前のセッションを読んで", "execute", read(target.session))
     expect(
       "session_read は、このターンの発言に @ 指定がなければ読まない",
-      unnamed.state === "completed" && unnamed.detail.includes('\\"ok\\":false') && !unnamed.detail.includes("TARGET-7f3a"),
+      unnamed.state === "completed" &&
+        parsed(unnamed)?.ok === false &&
+        /@ で指定されていません/.test(parsed(unnamed)?.reason ?? "") &&
+        !unnamed.text.includes("TARGET-7f3a"),
       unnamed,
     )
     // 別のプロジェクト（コミットのある別のリポジトリ）のセッション。
@@ -697,8 +721,8 @@ try {
       "session_read は、別のプロジェクトのセッションを読まない",
       other.projectID !== mine.projectID &&
         foreign.state === "completed" &&
-        foreign.detail.includes('\\"ok\\":false') &&
-        foreign.detail.includes("別のプロジェクト"),
+        parsed(foreign)?.ok === false &&
+        /別のプロジェクト/.test(parsed(foreign)?.reason ?? ""),
       { foreign, projects: [mine.projectID, other.projectID] },
     )
   })

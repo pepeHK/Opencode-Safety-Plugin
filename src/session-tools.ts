@@ -18,10 +18,19 @@ export const DEFAULT_LAST = 30
 export const MAX_LAST = 200
 
 const SESSION_ID = /^ses_[0-9A-Za-z]{8,64}$/
-/** `@ses_…` または `@session:ses_…`。前は行頭・空白・開き括弧、後ろは行末・空白・句読点・閉じ括弧。 */
-const MENTION = /(?<=^|[\s(（「『【[])@(?:session:)?(ses_[0-9A-Za-z]+)(?=$|[\s)）」』】\].,、。!?！？:;：；])/gu
-/** 呼んだターンの利用者の発言を探すとき、間にあってよい記録。 */
-const BETWEEN = new Set(["assistant", "system", "idle", "agent-selected", "model-selected", "location-switched", "skill", "shell"])
+/**
+ * `@ses_…` または `@session:ses_…`（半角の @ だけ）。前は行頭・空白・開き括弧。後ろは行末・空白・閉じ括弧・全角の句読点か、
+ * 後ろに空白か行末が続く半角の句読点（`.x` のように文字が続く形は、IDの続きとみなして一致させない）。
+ */
+const MENTION =
+  /(?<=^|[\s(（「『【[])@(?:session:)?(ses_[0-9A-Za-z]+)(?=$|[\s)）」』】\]、。！？：；]|[.,!?:;](?:$|\s))/gu
+/** URL とメールの範囲。この中の文字列は指定とみなさない。 */
+const URL_OR_MAIL = /[a-z][a-z0-9+.-]*:\/\/\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu
+/**
+ * 呼んだターンの利用者の発言を探すとき、間にあってよい記録。ターンの終わり（idle）・自動の投稿（synthetic）・
+ * 圧縮（compaction）は越えない。
+ */
+const BETWEEN = new Set(["assistant", "system", "agent-selected", "model-selected", "location-switched", "skill", "shell"])
 
 export interface SessionCurrentOutput {
   readonly sessionID: string
@@ -99,7 +108,7 @@ export type SessionReadOutput =
       readonly returned: number
       /** 1件の上限で本文を切り詰めた件数。 */
       readonly truncated: number
-      /** 会話が圧縮されていて、それより前の発言は読めない。 */
+      /** 会話に成功した圧縮がある。返した範囲に、圧縮より前の発言が含まれないことがある。 */
       readonly compacted: boolean
     }
   | { readonly ok: false; readonly reason: string; readonly advice: string }
@@ -123,7 +132,8 @@ function validProject(value: unknown): value is string {
 export function callingUserText(messages: readonly unknown[], messageID: string | undefined): string | undefined {
   if (!messageID) return undefined
   const index = messages.findIndex((message) => isRecord(message) && message.id === messageID)
-  if (index < 0) return undefined
+  // 起点は、道具を呼んだアシスタントの記録でなければならない。
+  if (index < 0 || (messages[index] as Record<string, unknown>).type !== "assistant") return undefined
   for (let i = index - 1; i >= 0; i--) {
     const message = messages[i]
     if (!isRecord(message)) return undefined
@@ -136,7 +146,7 @@ export function callingUserText(messages: readonly unknown[], messageID: string 
 
 /** 発言の中で `@` で名指しされたセッションID（挿入文と貼り付けを除く）。 */
 export function mentionedSessions(text: string): string[] {
-  return [...stripInjected(text).matchAll(MENTION)].map((match) => match[1] ?? "")
+  return [...stripInjected(text).replace(URL_OR_MAIL, " ").matchAll(MENTION)].map((match) => match[1] ?? "")
 }
 
 /** 会話の記録から、利用者の発言とアシスタントの文章だけを順に取り出す。 */
@@ -146,6 +156,7 @@ export function readTurns(messages: readonly unknown[]): { turns: ReadTurn[]; co
   for (const message of messages) {
     if (!isRecord(message)) continue
     if (message.type === "compaction") {
+      // 成功した圧縮があれば、API が返す範囲に圧縮より前の発言が含まれないことがある（含まれれば、それも返す）。
       // 失敗した圧縮や途中の圧縮では、前の発言は消えていない。
       if (message.status === "completed") compacted = true
       continue
@@ -169,9 +180,11 @@ export function readTurns(messages: readonly unknown[]): { turns: ReadTurn[]; co
 export function limitTurns(turns: readonly ReadTurn[], last: number) {
   const prepared = turns.map((turn): ReadTurn => {
     const text = redact(turn.text)
-    return text.length > MAX_TURN
-      ? { role: turn.role, text: `${text.slice(0, MAX_TURN)}…（以下${text.length - MAX_TURN}字を省略）`, truncated: true }
-      : { role: turn.role, text }
+    if (text.length <= MAX_TURN) return { role: turn.role, text }
+    // 省略の表示を含めて、1件の上限に収める。
+    // 表示は「…（以下N字を省略）」で、Nが10桁でも20字に収まる。
+    const kept = MAX_TURN - 20
+    return { role: turn.role, text: `${text.slice(0, kept)}…（以下${text.length - kept}字を省略）`, truncated: true }
   })
   const selected: ReadTurn[] = []
   let total = 0
@@ -233,12 +246,22 @@ export async function readSession(
   } catch {
     return refuse("指定されたセッションの会話が取れません。")
   }
+  // 照合から取得までの間に、どちらかのセッションが別のプロジェクトへ移されていないかを、返す前にもう一度確かめる。
+  // 取得の最中に移されて戻された場合までは防げない。
+  let after: [SessionInfoLike | undefined, SessionInfoLike | undefined]
+  try {
+    after = await Promise.all([deps.getSession(context.sessionID), deps.getSession(target)])
+  } catch {
+    return refuse("セッションの情報が取れません。")
+  }
+  if (after[0]?.projectID !== caller.projectID || after[1]?.projectID !== info.projectID)
+    return refuse("読んでいる間にセッションのプロジェクトが変わりました。")
   const { turns, compacted } = readTurns(messages)
   const { selected, truncated } = limitTurns(turns, last)
   return {
     ok: true,
     sessionID: target,
-    title: typeof info.title === "string" ? info.title : null,
+    title: typeof info.title === "string" ? redact(info.title) : null,
     turns: selected,
     total: turns.length,
     returned: selected.length,

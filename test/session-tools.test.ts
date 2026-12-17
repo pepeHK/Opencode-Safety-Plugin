@@ -110,6 +110,27 @@ test("session_read: 許可の条件を満たさなければ、対象の本文も
     ["通知の中にだけある", deps(`<system-reminder>@${TARGET}</system-reminder>`), { sessionID: TARGET }],
     ["自動の投稿が起こしたターン", deps("", { own: callerMessages(`@${TARGET}`, { between: [{ type: "synthetic", id: "s", text: "自動" }] }) }), { sessionID: TARGET }],
     ["圧縮をまたぐ", deps("", { own: callerMessages(`@${TARGET}`, { between: [{ type: "compaction", id: "c" }] }) }), { sessionID: TARGET }],
+    [
+      "終わったターンにだけある（間に新しい利用者の発言がない）",
+      deps("", {
+        own: [
+          { type: "user", id: "msg_user", text: `@${TARGET} を読んで` },
+          { type: "assistant", id: "a1", content: [{ type: "text", text: "読みました" }] },
+          { type: "idle", id: "i1" },
+          { type: "assistant", id: "msg_call", content: [] },
+        ],
+      }),
+      { sessionID: TARGET },
+    ],
+    [
+      "起点がアシスタントの記録でない",
+      deps("", { own: [{ type: "user", id: "msg_call", text: `@${TARGET}` }] }),
+      { sessionID: TARGET },
+    ],
+    ["URL の中にだけある", deps(`https://example.com/(@${TARGET})/x を見て`), { sessionID: TARGET }],
+    ["メールの中にだけある", deps(`a.b@${TARGET}.example.com に送った`), { sessionID: TARGET }],
+    ["全角の＠", deps(`＠${TARGET} を読んで`), { sessionID: TARGET }],
+    ["ID の後ろに . と文字が続く", deps(`@${TARGET}.md を読んで`), { sessionID: TARGET }],
     ["IDの一部だけが一致", deps(`@${TARGET}x を読んで`), { sessionID: TARGET }],
     ["前に区切りがない", deps(`a@${TARGET}`), { sessionID: TARGET }],
     ["@ がない", deps(`${TARGET} を読んで`), { sessionID: TARGET }],
@@ -148,6 +169,11 @@ test("session_read: 伏せてから切り詰め、上限を超えると古い方
   assert.ok(out.ok)
   assert.equal(out.truncated, 1)
   assert.equal(out.turns[0]?.truncated, true)
+  // 省略の表示を含めて、1件の上限に収まる。
+  assert.ok((out.turns[0]?.text.length ?? 0) <= MAX_TURN)
+  const huge = await readSession(deps(`@${TARGET}`, { target: [{ type: "user", id: "h", text: "う".repeat(5_000_000) }] }), { sessionID: TARGET }, call)
+  assert.ok(huge.ok)
+  assert.ok((huge.turns[0]?.text.length ?? 0) <= MAX_TURN)
   // 切り詰めの前に伏せたので、秘密の値の先頭が残らない。
   assert.doesNotMatch(out.turns[0]?.text ?? "", /ghp_a/)
   assert.match(out.turns[0]?.text ?? "", /字を省略/)
@@ -168,6 +194,21 @@ test("session_read: 伏せてから切り詰め、上限を超えると古い方
   assert.ok(compacted.ok)
   assert.equal(compacted.compacted, true)
   assert.doesNotMatch(JSON.stringify(compacted), /要約は返さない/)
+  // 圧縮の前後の発言が API から返れば、どちらも返し、compacted で圧縮があったことを示す。
+  const middle = await readSession(
+    deps(`@${TARGET}`, {
+      target: [
+        { type: "user", id: "b", text: "圧縮の前の発言" },
+        { type: "compaction", id: "c", status: "completed", summary: "要約は返さない" },
+        { type: "user", id: "a", text: "圧縮の後の発言" },
+      ],
+    }),
+    { sessionID: TARGET },
+    call,
+  )
+  assert.ok(middle.ok)
+  assert.equal(middle.compacted, true)
+  assert.deepEqual(middle.turns.map((turn) => turn.text), ["圧縮の前の発言", "圧縮の後の発言"])
   // 失敗した圧縮では、前の発言は消えていない。
   const failed = await readSession(
     deps(`@${TARGET}`, { target: [...TARGET_MESSAGES, { type: "compaction", id: "c", status: "failed" }] }),
@@ -182,4 +223,31 @@ test("session_read: @ の指定の取り出し", () => {
   assert.deepEqual(mentionedSessions(`@${TARGET} と @session:${OTHER}。`), [TARGET, OTHER])
   assert.deepEqual(mentionedSessions(`メール a@${TARGET}`), [])
   assert.deepEqual(mentionedSessions(`「@${TARGET}」`), [TARGET])
+  assert.deepEqual(mentionedSessions(`（@${TARGET}）の続き`), [TARGET])
+  assert.deepEqual(mentionedSessions(`読んで: @${TARGET}.`), [TARGET])
+  assert.deepEqual(mentionedSessions(`@${TARGET}, @${OTHER}\n`), [TARGET, OTHER])
+  assert.deepEqual(mentionedSessions(`@${TARGET}.md`), [])
+  assert.deepEqual(mentionedSessions(`https://example.com/@${TARGET} と http://x.test/?q=(@${OTHER})`), [])
+  assert.deepEqual(mentionedSessions(`＠${TARGET}`), [])
+})
+
+test("session_read: 照合から取得までの間にプロジェクトが変われば返さない。題名も伏せる", async () => {
+  const d = deps(`@${TARGET}`)
+  let moved = false
+  const moving: SessionToolDeps = {
+    getSession: async (id) => (id === TARGET && moved ? { title: "t", projectID: "p2" } : d.getSession(id)),
+    messages: async (id) => {
+      const out = await d.messages(id)
+      if (id === TARGET) moved = true
+      return out
+    },
+  }
+  const out = await readSession(moving, { sessionID: TARGET }, call)
+  assert.equal(out.ok, false)
+  assert.doesNotMatch(JSON.stringify(out), /対象の/)
+
+  const secret = "ghp_" + "b".repeat(36)
+  const titled = await readSession(deps(`@${TARGET}`, { sessions: { [TARGET]: { title: `題 ${secret}`, projectID: "p1" } } }), { sessionID: TARGET }, call)
+  assert.ok(titled.ok)
+  assert.doesNotMatch(JSON.stringify(titled), /ghp_b/)
 })
