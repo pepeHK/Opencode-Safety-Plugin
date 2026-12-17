@@ -6,7 +6,7 @@ import { ShellCalls } from "./calls.ts"
 import { DEFAULT_ACTIONS, matchesAction, parseAgents, parseConfig } from "./config.ts"
 import type { DecisionApi } from "./decision.ts"
 import { redact } from "./redact.ts"
-import { registerSessionTools } from "./session-tools.ts"
+import { registerSessionTools, type SessionInfoLike } from "./session-tools.ts"
 import { combine, describe, explain, failure, message, review, STAGE_LABELS, type ReviewDeps } from "./review.ts"
 import { isProtectedPath } from "./safe/sensitive.ts"
 import { oneLine, STATUS_RPC, type Status } from "./status.ts"
@@ -180,7 +180,10 @@ const plugin: Plugin.Plugin = {
       await optional("tool.transform", () =>
         registerSessionTools(
           (ctx.tool as unknown as { transform: Parameters<typeof registerSessionTools>[0] }).transform,
-          async (sessionID) => ctx.session.get({ sessionID }) as Promise<{ title?: unknown }>,
+          {
+            getSession: async (sessionID) => ctx.session.get({ sessionID }) as Promise<SessionInfoLike>,
+            messages: async (sessionID) => ctx.session.context({ sessionID }) as Promise<readonly unknown[]>,
+          },
         ),
       )
 

@@ -32,7 +32,7 @@ export interface Config {
   readonly denyCommands: readonly string[]
   /** 拡張子のあるファイルを名指しした git restore を、denyCommands の `git restore *` から外す。 */
   readonly allowNamedFileRestore: boolean
-  /** セッションまわりの道具（session_current）を登録する。審査の判定には関わらない。 */
+  /** セッションまわりの道具（session_current・session_read）を登録する。審査の判定には関わらない。 */
   readonly sessionTools: boolean
   /** 審査できなかったとき（設定の誤り、モデルの失敗、全文が取れない、例外）の判定。 */
   readonly onFailure: "ask" | "deny"

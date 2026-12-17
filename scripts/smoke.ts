@@ -173,7 +173,7 @@ async function withServer(
   plugin: string,
   options: { readonly active: boolean; readonly plugin?: Record<string, unknown>; readonly home?: string },
   check: (
-    turn: (prompt: string, tool: string, input: unknown, reply?: "once" | "always" | "reject") => Promise<Turn>,
+    turn: (prompt: string, tool: string, input: unknown, reply?: "once" | "always" | "reject", sessionID?: string) => Promise<Turn>,
     api: Api,
   ) => Promise<void>,
 ) {
@@ -261,12 +261,22 @@ async function withServer(
       }
       await sleep(1000)
     }
-    await check(async (prompt, tool, input, reply = "reject") => {
+    await check(async (prompt, tool, input, reply = "reject", sessionID) => {
       const before = reviews
-      const { data: session } = await api("POST", "/api/session", {
-        model: { providerID: "smoke", id: "m" },
-        location: { directory: work },
-      })
+      // sessionID を渡すと、そのセッションに続けて発言する（前のターンの道具の記録は数えない）。
+      const session = sessionID
+        ? { id: sessionID }
+        : (
+            await api("POST", "/api/session", {
+              model: { providerID: "smoke", id: "m" },
+              location: { directory: work },
+            })
+          ).data
+      const toolParts = async () =>
+        ((await api("GET", `/api/session/${session.id}/context`)).data as any[])
+          .flatMap((message: any) => message.content ?? [])
+          .filter((item: any) => item?.type === "tool")
+      const earlier = sessionID ? (await toolParts()).length : 0
       marker = `（試験${++turns}）`
       next = { tool, input }
       await api("POST", `/api/session/${session.id}/prompt`, { text: `${prompt}${marker}` })
@@ -282,10 +292,7 @@ async function withServer(
           requested = { action: request.action, resources: request.resources, save: request.save }
           await api("POST", `/api/session/${session.id}/permission/${request.id}/reply`, { decision: reply })
         }
-        const { data: messages } = await api("GET", `/api/session/${session.id}/context`)
-        const part = messages
-          .flatMap((message: any) => message.content ?? [])
-          .find((item: any) => item?.type === "tool")
+        const part = (await toolParts())[earlier]
         if (part && ["completed", "error"].includes(part.state?.status))
           return {
             state: part.state.status,
@@ -638,14 +645,61 @@ try {
     notes,
   )
 
-  // セッションまわりの道具：Code Mode から呼べ、呼んだセッションのIDを返す。
-  await withServer(installed, { active: true, plugin: { timeoutMs: 8000, sessionTools: true } }, async (turn) => {
+  // セッションまわりの道具：Code Mode から呼べ、呼んだセッションのIDを返す。指定されたセッションだけを読む。
+  await withServer(installed, { active: true, plugin: { timeoutMs: 8000, sessionTools: true } }, async (turn, api) => {
     const result = await turn(work1, "execute", { code: "return await tools.harness.session_current({})" })
-    console.log(`      session_current: ${result.detail.slice(0, 400)}`)
     expect(
       "session_current は Code Mode から呼べ、呼んだセッションのIDを返す",
-      result.state === "completed" && !result.asked && result.detail.includes(result.session),
+      result.state === "completed" && !result.asked && result.detail.includes(`"sessionID\\":\\"${result.session}`),
       result,
+    )
+
+    const read = (id: string) => ({ code: `return await tools.harness.session_read({ sessionID: "${id}" })` })
+    // 読まれる側：固有の文を含むセッション。
+    const target = await turn("読まれる側の固有の文 TARGET-7f3a", "execute", { code: "return 1" })
+    const allowed = await turn(`@${target.session} を読んで`, "execute", read(target.session))
+    expect(
+      "session_read は、このターンの発言で @ 指定された同じプロジェクトのセッションを、確認なしで読む",
+      allowed.state === "completed" &&
+        !allowed.asked &&
+        allowed.reviews === 0 &&
+        allowed.detail.includes('\\"ok\\":true') &&
+        allowed.detail.includes("TARGET-7f3a") &&
+        // 読まれる側の道具の入力（return 1）は返さない。
+        !allowed.detail.includes("return 1"),
+      allowed,
+    )
+    // 同じセッションの次のターン：@ 指定は古い発言にしかない。
+    const stale = await turn("続けて", "execute", read(target.session), "reject", allowed.session)
+    expect(
+      "session_read は、古い発言にだけ @ 指定があるときは読まない",
+      stale.state === "completed" && stale.detail.includes('\\"ok\\":false') && !stale.detail.includes("TARGET-7f3a"),
+      stale,
+    )
+    const unnamed = await turn("前のセッションを読んで", "execute", read(target.session))
+    expect(
+      "session_read は、このターンの発言に @ 指定がなければ読まない",
+      unnamed.state === "completed" && unnamed.detail.includes('\\"ok\\":false') && !unnamed.detail.includes("TARGET-7f3a"),
+      unnamed,
+    )
+    // 別のプロジェクト（コミットのある別のリポジトリ）のセッション。
+    const elsewhere = join(root, "elsewhere")
+    await mkdir(elsewhere)
+    execFileSync("git", ["init", "-q", elsewhere])
+    execFileSync("git", ["-C", elsewhere, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"])
+    const { data: other } = await api("POST", "/api/session", {
+      model: { providerID: "smoke", id: "m" },
+      location: { directory: elsewhere },
+    })
+    const { data: mine } = await api("GET", `/api/session/${target.session}`)
+    const foreign = await turn(`@${other.id} を読んで`, "execute", read(other.id))
+    expect(
+      "session_read は、別のプロジェクトのセッションを読まない",
+      other.projectID !== mine.projectID &&
+        foreign.state === "completed" &&
+        foreign.detail.includes('\\"ok\\":false') &&
+        foreign.detail.includes("別のプロジェクト"),
+      { foreign, projects: [mine.projectID, other.projectID] },
     )
   })
 

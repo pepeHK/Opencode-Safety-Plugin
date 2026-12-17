@@ -36,8 +36,8 @@ interface Options {
   readonly subscribeError?: boolean
   /** 購読がイベントを渡した後、中止の合図まで待ち続ける。 */
   readonly subscribeWait?: boolean
-  /** 道具の登録（tool.transform）が失敗する。 */
-  readonly transformError?: boolean
+  /** 道具の登録（tool.transform）が失敗する場所：登録の前、コールバックの中（名前空間）、2つ目の追加。 */
+  readonly transformError?: "before" | "callback" | "second"
 }
 
 async function load(options: unknown, behavior: Options = {}) {
@@ -61,8 +61,17 @@ async function load(options: unknown, behavior: Options = {}) {
       ...domain("tool"),
       transform: async (callback: (editor: unknown) => void) => {
         transforms++
-        if (behavior.transformError) throw new Error("transform")
-        callback({ namespace: (item: unknown) => namespaces.push(item), add: (item: unknown) => added.push(item) })
+        if (behavior.transformError === "before") throw new Error("transform")
+        callback({
+          namespace: (item: unknown) => {
+            if (behavior.transformError === "callback") throw new Error("namespace")
+            namespaces.push(item)
+          },
+          add: (item: unknown) => {
+            if (behavior.transformError === "second" && added.length === 1) throw new Error("add")
+            added.push(item)
+          },
+        })
         return { dispose: async () => {} }
       },
     },
@@ -518,7 +527,10 @@ test("sessionTools: 有効なときだけ session_current を登録し、呼ん�
   assert.deepEqual(on.namespaces.map((item: any) => item.name), ["harness"])
   assert.deepEqual(on.added.map((item: any) => [item.name, item.options?.namespace, item.options?.codemode]), [
     ["session_current", "harness", true],
+    ["session_read", "harness", true],
   ])
+  assert.deepEqual(on.added[1].input.required, ["sessionID"])
+  assert.ok(on.added[1].output?.properties?.turns)
   const tool = on.added[0]
   // output を返すので、出力の形を宣言している（宣言がないと OpenCode 2.5.1 は失敗にする）。
   assert.deepEqual(tool.output?.required, ["sessionID", "title", "codemode"])
@@ -532,9 +544,18 @@ test("sessionTools: 有効なときだけ session_current を登録し、呼ん�
   assert.equal((await on.evaluate("make")).effect, "allow")
 })
 
-test("sessionTools: 登録に失敗しても、読込は失敗せず審査は今までどおり", async () => {
-  const loaded = await load({ model, audit: false, sessionTools: true }, { transformError: true, probabilities: { irreversible: 0.9 } })
-  assert.equal(loaded.transforms(), 1)
-  assert.equal(loaded.added.length, 0)
-  assert.equal((await loaded.evaluate("git push --force")).effect, "deny")
+test("sessionTools: 登録のどこで失敗しても、読込は失敗せず許可・確認・拒否は今までどおり", async () => {
+  for (const [where, added] of [["before", 0], ["callback", 0], ["second", 1]] as const) {
+    const safe = await load({ model, audit: false, sessionTools: true }, { transformError: where })
+    assert.equal(safe.transforms(), 1, where)
+    assert.equal(safe.added.length, added, where)
+    assert.equal((await safe.evaluate("make")).effect, "allow", where)
+    const risky = await load({ model, audit: false, sessionTools: true }, { transformError: where, probabilities: { irreversible: 0.9 } })
+    assert.equal((await risky.evaluate("git push --force")).effect, "deny", where)
+    const asking = await load(
+      { model, audit: false, sessionTools: true, onRisk: "ask" },
+      { transformError: where, probabilities: { irreversible: 0.9 } },
+    )
+    assert.equal((await asking.evaluate("git push --force")).effect, "ask", where)
+  }
 })
