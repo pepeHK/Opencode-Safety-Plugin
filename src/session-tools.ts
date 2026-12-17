@@ -24,8 +24,12 @@ const SESSION_ID = /^ses_[0-9A-Za-z]{8,64}$/
  */
 const MENTION =
   /(?<=^|[\s(（「『【[])@(?:session:)?(ses_[0-9A-Za-z]+)(?=$|[\s)）」』】\]、。！？：；]|[.,!?:;](?:$|\s))/gu
-/** URL とメールの範囲。この中の文字列は指定とみなさない。 */
-const URL_OR_MAIL = /[a-z][a-z0-9+.-]*:\/\/\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu
+/**
+ * URL とメールの範囲（大文字と小文字を区別しない）。この範囲と重なる指定は、指定とみなさない。
+ * 長い英数字の列で探索が二乗にならないよう、語の先頭からだけ探す。
+ */
+const URL_OR_MAIL =
+  /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/\S+|(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu
 /**
  * 呼んだターンの利用者の発言を探すとき、間にあってよい記録。ターンの終わり（idle）・自動の投稿（synthetic）・
  * 圧縮（compaction）は越えない。
@@ -146,7 +150,12 @@ export function callingUserText(messages: readonly unknown[], messageID: string 
 
 /** 発言の中で `@` で名指しされたセッションID（挿入文と貼り付けを除く）。 */
 export function mentionedSessions(text: string): string[] {
-  return [...stripInjected(text).replace(URL_OR_MAIL, " ").matchAll(MENTION)].map((match) => match[1] ?? "")
+  const clean = stripInjected(text)
+  // 元の発言のまま前後の境界を見て、URL・メールの範囲と重なるものを除く（置き換えると新しい境界ができるため）。
+  const spans = [...clean.matchAll(URL_OR_MAIL)].map((match) => [match.index, match.index + match[0].length] as const)
+  return [...clean.matchAll(MENTION)]
+    .filter((match) => !spans.some(([start, end]) => match.index >= start && match.index < end))
+    .map((match) => match[1] ?? "")
 }
 
 /** 会話の記録から、利用者の発言とアシスタントの文章だけを順に取り出す。 */

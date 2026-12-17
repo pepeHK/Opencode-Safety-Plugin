@@ -229,6 +229,14 @@ test("session_read: @ の指定の取り出し", () => {
   assert.deepEqual(mentionedSessions(`@${TARGET}.md`), [])
   assert.deepEqual(mentionedSessions(`https://example.com/@${TARGET} と http://x.test/?q=(@${OTHER})`), [])
   assert.deepEqual(mentionedSessions(`＠${TARGET}`), [])
+  assert.deepEqual(mentionedSessions(`HTTPS://EXAMPLE.COM/(@${TARGET})`), [])
+  // メールを除いても、元の発言で @ の前に区切りがなければ指定とみなさない。
+  assert.deepEqual(mentionedSessions(`x@y.com@${TARGET}`), [])
+  assert.deepEqual(mentionedSessions(`a@b.co (@${TARGET})`), [TARGET])
+  // 長い英数字の列でも、探索が二乗にならない。
+  const started = performance.now()
+  mentionedSessions(`${"a".repeat(200_000)} ${"b1".repeat(100_000)}@x`)
+  assert.ok(performance.now() - started < 2000)
 })
 
 test("session_read: 照合から取得までの間にプロジェクトが変われば返さない。題名も伏せる", async () => {
