@@ -36,6 +36,8 @@ interface Options {
   readonly subscribeError?: boolean
   /** 購読がイベントを渡した後、中止の合図まで待ち続ける。 */
   readonly subscribeWait?: boolean
+  /** 道具の登録（tool.transform）が失敗する。 */
+  readonly transformError?: boolean
 }
 
 async function load(options: unknown, behavior: Options = {}) {
@@ -43,6 +45,9 @@ async function load(options: unknown, behavior: Options = {}) {
   let calls = 0
   const statuses: any[] = []
   const subscriptions: { types?: readonly string[]; signal?: AbortSignal; ended?: boolean }[] = []
+  const added: any[] = []
+  const namespaces: any[] = []
+  let transforms = 0
   const domain = (name: string) => ({
     hook: async (event: string, callback: Hook) => {
       hooks.set(`${name}.${event}`, callback)
@@ -52,7 +57,15 @@ async function load(options: unknown, behavior: Options = {}) {
   const ctx = {
     options,
     location: { directory: "/work" },
-    tool: domain("tool"),
+    tool: {
+      ...domain("tool"),
+      transform: async (callback: (editor: unknown) => void) => {
+        transforms++
+        if (behavior.transformError) throw new Error("transform")
+        callback({ namespace: (item: unknown) => namespaces.push(item), add: (item: unknown) => added.push(item) })
+        return { dispose: async () => {} }
+      },
+    },
     permission: domain("permission"),
     shell: domain("shell"),
     ...(behavior.rpc === "missing"
@@ -84,7 +97,10 @@ async function load(options: unknown, behavior: Options = {}) {
           },
         }
       : {}),
-    session: { get: async () => ({}), context: async () => [{ type: "user", text: "お願いします" }] },
+    session: {
+      get: async (input: { sessionID?: string } = {}) => (input.sessionID === "s-no-title" ? {} : { title: "試験の題名" }),
+      context: async () => [{ type: "user", text: "お願いします" }],
+    },
     experimental: {
       generate: {
         decisions: async () => {
@@ -112,7 +128,7 @@ async function load(options: unknown, behavior: Options = {}) {
     hooks.get("tool.execute.after")?.({ tool: "shell", sessionID: "s", id: "c" })
     return event as { effect: string; message?: string }
   }
-  return { evaluate, cleanup, calls: () => calls, statuses, hooks, subscriptions }
+  return { evaluate, cleanup, calls: () => calls, statuses, hooks, subscriptions, added, namespaces, transforms: () => transforms }
 }
 
 const model = "p/m"
@@ -490,4 +506,35 @@ test("Allow always: 購読を待っている間に終了しても、中止の合
   assert.equal(loaded.subscriptions[0]?.ended, true)
   const lines = (await readFile(join(state, "opencode-safety-plugin", "audit.jsonl"), "utf8")).trim().split("\n")
   assert.ok(lines.some((line) => line.includes('"per_w1"')))
+})
+
+test("sessionTools: 有効なときだけ session_current を登録し、呼んだセッションのIDと題名を返す", async () => {
+  const off = await load({ model, audit: false })
+  assert.equal(off.transforms(), 0)
+  assert.equal(off.added.length, 0)
+
+  const on = await load({ model, audit: false, sessionTools: true })
+  assert.equal(on.transforms(), 1)
+  assert.deepEqual(on.namespaces.map((item: any) => item.name), ["harness"])
+  assert.deepEqual(on.added.map((item: any) => [item.name, item.options?.namespace, item.options?.codemode]), [
+    ["session_current", "harness", true],
+  ])
+  const tool = on.added[0]
+  // output を返すので、出力の形を宣言している（宣言がないと OpenCode 2.5.1 は失敗にする）。
+  assert.deepEqual(tool.output?.required, ["sessionID", "title", "codemode"])
+  const result = await tool.execute({}, { sessionID: "ses_abc", codemode: true })
+  assert.deepEqual(result.output, { sessionID: "ses_abc", title: "試験の題名", codemode: true })
+  assert.deepEqual(JSON.parse(result.content), result.output)
+  // 題名が無くても、IDは返す。
+  const untitled = await tool.execute({}, { sessionID: "s-no-title" })
+  assert.deepEqual(untitled.output, { sessionID: "s-no-title", title: null, codemode: false })
+  // 審査は今までどおり。
+  assert.equal((await on.evaluate("make")).effect, "allow")
+})
+
+test("sessionTools: 登録に失敗しても、読込は失敗せず審査は今までどおり", async () => {
+  const loaded = await load({ model, audit: false, sessionTools: true }, { transformError: true, probabilities: { irreversible: 0.9 } })
+  assert.equal(loaded.transforms(), 1)
+  assert.equal(loaded.added.length, 0)
+  assert.equal((await loaded.evaluate("git push --force")).effect, "deny")
 })

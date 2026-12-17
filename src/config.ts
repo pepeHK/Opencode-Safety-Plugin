@@ -32,6 +32,8 @@ export interface Config {
   readonly denyCommands: readonly string[]
   /** 拡張子のあるファイルを名指しした git restore を、denyCommands の `git restore *` から外す。 */
   readonly allowNamedFileRestore: boolean
+  /** セッションまわりの道具（session_current）を登録する。審査の判定には関わらない。 */
+  readonly sessionTools: boolean
   /** 審査できなかったとき（設定の誤り、モデルの失敗、全文が取れない、例外）の判定。 */
   readonly onFailure: "ask" | "deny"
   /** 審査するエージェント。未指定ならすべて。一覧にないエージェントの操作には手を付けない。 */
@@ -109,6 +111,7 @@ const KEYS = new Set([
   "askCommands",
   "denyCommands",
   "allowNamedFileRestore",
+  "sessionTools",
   "onFailure",
   "agents",
   "resolveAsk",
@@ -189,7 +192,7 @@ export function parseConfig(options: unknown): ConfigResult {
       return fail(`しきい値 ${key} は 0 より大きく 1 以下です`)
   }
 
-  for (const key of ["resolveAsk", "audit", "auditCommands", "allowNamedFileRestore"] as const) {
+  for (const key of ["resolveAsk", "audit", "auditCommands", "allowNamedFileRestore", "sessionTools"] as const) {
     if (options[key] !== undefined && typeof options[key] !== "boolean") return fail(`${key} は真偽値です`)
   }
 
@@ -220,6 +223,7 @@ export function parseConfig(options: unknown): ConfigResult {
       askCommands: askCommands as string[],
       denyCommands: denyCommands as string[],
       allowNamedFileRestore: options.allowNamedFileRestore === true,
+      sessionTools: options.sessionTools === true,
       onFailure,
       agents: agents as string[] | undefined,
       resolveAsk: options.resolveAsk !== false,

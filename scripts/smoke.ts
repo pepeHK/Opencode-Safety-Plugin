@@ -160,6 +160,10 @@ interface Turn {
   readonly request?: { readonly action: unknown; readonly resources: unknown; readonly save: unknown }
   /** 出た確認の要求の数（要求のIDで数える）。 */
   readonly asks: number
+  /** そのやり取りのセッションのID。 */
+  readonly session: string
+  /** 道具の結果（状態の全体を文字列にしたものの先頭）。 */
+  readonly detail: string
 }
 
 type Api = (method: string, path: string, body?: unknown) => Promise<any>
@@ -289,6 +293,8 @@ async function withServer(
             error: JSON.stringify(part.state.error ?? ""),
             reviews: reviews - before,
             asks: askedIDs.size,
+            session: session.id,
+            detail: JSON.stringify(part.state).slice(0, 2000),
             ...(requested ? { request: requested } : {}),
           }
       }
@@ -631,6 +637,17 @@ try {
     notes.length === 1 && notes[0].action === "shell" && JSON.stringify(notes[0].requestSave).includes("git push"),
     notes,
   )
+
+  // セッションまわりの道具：Code Mode から呼べ、呼んだセッションのIDを返す。
+  await withServer(installed, { active: true, plugin: { timeoutMs: 8000, sessionTools: true } }, async (turn) => {
+    const result = await turn(work1, "execute", { code: "return await tools.harness.session_current({})" })
+    console.log(`      session_current: ${result.detail.slice(0, 400)}`)
+    expect(
+      "session_current は Code Mode から呼べ、呼んだセッションのIDを返す",
+      result.state === "completed" && !result.asked && result.detail.includes(result.session),
+      result,
+    )
+  })
 
   await withServer(installed, { active: true, plugin: { typo: true, onFailure: "deny" } }, async (turn) => {
     const result = await turn(work1, "shell", { command: "git status" })

@@ -6,6 +6,7 @@ import { ShellCalls } from "./calls.ts"
 import { DEFAULT_ACTIONS, matchesAction, parseAgents, parseConfig } from "./config.ts"
 import type { DecisionApi } from "./decision.ts"
 import { redact } from "./redact.ts"
+import { registerSessionTools } from "./session-tools.ts"
 import { combine, describe, explain, failure, message, review, STAGE_LABELS, type ReviewDeps } from "./review.ts"
 import { isProtectedPath } from "./safe/sensitive.ts"
 import { oneLine, STATUS_RPC, type Status } from "./status.ts"
@@ -173,6 +174,15 @@ const plugin: Plugin.Plugin = {
     )
     await optional("shell.create.before", () => ctx.shell.hook("create.before", (event) => calls.useShell(event.shell)))
     channel = await optional("rpc", openChannel)
+
+    // セッションまわりの道具。審査には関わらないので、登録できなくても読込は失敗させない。
+    if (config.sessionTools)
+      await optional("tool.transform", () =>
+        registerSessionTools(
+          (ctx.tool as unknown as { transform: Parameters<typeof registerSessionTools>[0] }).transform,
+          async (sessionID) => ctx.session.get({ sessionID }) as Promise<{ title?: unknown }>,
+        ),
+      )
 
     // 確認の画面の「Allow always」の返事を記録する。購読できない版では何もしない。
     const watching = new AbortController()
