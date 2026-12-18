@@ -65,6 +65,7 @@ const deps = (decisions: DecisionApi, timeoutMs = 1000): ReviewDeps => ({
     askCommands: [],
     denyCommands: [],
     allowNamedFileRestore: false,
+    sessionTools: false,
     onFailure: "ask",
     agents: undefined,
     resolveAsk: false,
@@ -918,4 +919,14 @@ test("allowNamedFileRestore: 設定は真偽値だけを受け付け、既定は
   assert.ok(set.ok)
   assert.equal(set.config.allowNamedFileRestore, true)
   assert.equal(parseConfig({ model: "a/b", allowNamedFileRestore: "yes" }).ok, false)
+})
+
+test("sessionTools: 設定は真偽値だけを受け付け、既定は無効", () => {
+  const omitted = parseConfig({ model: "a/b" })
+  assert.ok(omitted.ok)
+  assert.equal(omitted.config.sessionTools, false)
+  const set = parseConfig({ model: "a/b", sessionTools: true })
+  assert.ok(set.ok)
+  assert.equal(set.config.sessionTools, true)
+  assert.equal(parseConfig({ model: "a/b", sessionTools: "yes" }).ok, false)
 })

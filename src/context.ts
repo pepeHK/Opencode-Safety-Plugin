@@ -116,7 +116,7 @@ const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max / 2)}…<TRUNCATED>…${text.slice(-max / 2)}` : text
 
 /** ユーザーが書いていない挿入文と貼り付けを除く。貼り付けの中の指示を承認とみなさないため。 */
-function stripInjected(text: string): string {
+export function stripInjected(text: string): string {
   return text
     .replace(/<(system-reminder|system-update|pasted_content)\b[^>]*>[\s\S]*?(<\/\1[^>]*>|$)/gi, "<OMITTED>")
     .trim()
