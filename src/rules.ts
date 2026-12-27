@@ -45,7 +45,7 @@ export function applyRules(
     operation.content,
     operation.segments,
     operation.shell ?? "posix",
-    // シェルが分からないときと、全文が分からないときは、名指しのファイルの git restore の例外を効かせない。
+    // シェルが分からないときと、全文が分からないときは、名指しのファイルの git restore・git checkout の例外を効かせない。
     {
       ...denyOptions,
       allowNamedFileRestore:
