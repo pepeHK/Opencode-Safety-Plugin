@@ -205,8 +205,8 @@ const RESERVED = new Set([
 /** allowNamedFileRestore で外す規則。ひな型の書き方と同じ文字列のときだけ外す。 */
 const RESTORE_RULE = "git restore *"
 const CHECKOUT_RULE = "git checkout * -- *"
-/** 名指しのファイルの git checkout で、戻し元に認めるコミットID。16進の 7〜40 字だけ（ブランチ名・`~`・`^`・`..` は認めない）。 */
-const COMMIT_ID = /^[0-9a-f]{7,40}$/
+/** 名指しのファイルの git checkout で、戻し元に認めるコミットID。16進（大文字・小文字）の 7〜40 字だけ（ブランチ名・`~`・`^`・`..` は認めない）。 */
+const COMMIT_ID = /^[0-9a-fA-F]{7,40}$/
 /** 名指しのファイルのパス。英数字・_・.・/・- だけで、最後の要素が拡張子つきのファイル名。 */
 const PATH_WORD = /^[A-Za-z0-9_./-]+$/
 const FILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_-]+$/
@@ -286,7 +286,12 @@ export function deniedCommand(
   // 全文を解析できたときの最上位のコマンドに限る。
   // parsePosix は制御構文（if・while など）の構造を追わず、内側のコマンドも同じ階層に返すため、
   // 予約語で始まるコマンドがあれば、その操作では例外を効かせない。
-  const parsed = options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 ? parsePosix(content) : undefined
+  // OpenCode の断片にはリダイレクトが入らないことがあり、parsePosix も害のないリダイレクトを引数から落とすため、
+  // 全文にリダイレクト・展開・コマンド置換の記号があれば、その操作では例外を効かせない。
+  const parsed =
+    options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 && !/[<>$`]/.test(content)
+      ? parsePosix(content)
+      : undefined
   const topLevel =
     parsed && !parsed.some((tokens) => RESERVED.has(tokens[0]?.value ?? ""))
       ? new Set(parsed.map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))

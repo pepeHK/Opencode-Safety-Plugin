@@ -446,6 +446,7 @@ test("allowNamedFileRestore: 名指しのファイルの git checkout [<コミ�
     "git -C repo checkout 40eea61 -- a.md",
     'git checkout 40eea61 -- "a.md"',
     "git checkout 40eea61 -- .github/workflows/ci.yml",
+    "git checkout 40EEA61 -- a.md",
   ])
     assert.equal(deniedNamed(command), undefined, command)
   // 設定がなければ、今と同じく拒否する。
@@ -482,7 +483,7 @@ test("allowNamedFileRestore: 作業ツリー全体・ディレクトリ・コミ
     "git checkout 40eea61...d750981 -- a.md",
     "git checkout 40eea61..d750981 -- a.md",
     "git checkout ~40eea61 -- a.md",
-    "git checkout 40EEA61 -- a.md",
+    "git checkout 40eea6g -- a.md",
     "git checkout 40eea6 -- a.md",
     "git checkout 40eea610c4e2d1b9a3f5e6d7c8b9a0f1e2d3c4b5a -- a.md",
     // オプション・前置き・包み・入れ子
@@ -515,6 +516,22 @@ test("allowNamedFileRestore: 作業ツリー全体・ディレクトリ・コミ
     }),
   )
   assert.ok(deniedCommand(RULES, "if true; then git checkout 40eea61 -- a.md; fi", ["git checkout 40eea61 -- a.md"], "posix", { allowNamedFileRestore: true }))
+})
+
+test("allowNamedFileRestore: 全文にリダイレクト・展開があれば、断片に入っていなくても名指しの例外を効かせない", () => {
+  // OpenCode の断片にリダイレクトが入らない場合。全文と断片を分けて渡す。
+  for (const [content, segment] of [
+    ["git checkout 40eea61 -- a.md >/dev/null", "git checkout 40eea61 -- a.md"],
+    ["git checkout 40eea61 -- a.md 2>&1", "git checkout 40eea61 -- a.md"],
+    ["git checkout -- a.md 2>/dev/null", "git checkout -- a.md"],
+    ["git restore a.md >/dev/null", "git restore a.md"],
+    ["git restore a.md 2>&1", "git restore a.md"],
+    ["git restore a.md && echo $HOME", "git restore a.md"],
+  ] as const)
+    assert.ok(deniedCommand(RULES, content, [segment], "posix", { allowNamedFileRestore: true }), content)
+  // 記号のない全文では、これまでどおり外す。
+  assert.equal(deniedCommand(RULES, "git checkout 40eea61 -- a.md", ["git checkout 40eea61 -- a.md"], "posix", { allowNamedFileRestore: true }), undefined)
+  assert.equal(deniedCommand(RULES, "git restore a.md", ["git restore a.md"], "posix", { allowNamedFileRestore: true }), undefined)
 })
 
 test("allowNamedFileRestore: -- のない git checkout の判定は変えない", () => {
