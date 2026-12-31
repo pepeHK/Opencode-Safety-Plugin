@@ -586,7 +586,13 @@ try {
 
   // 承認の読み違い（承認の確率が帯に入る）だけを、拒否ではなく確認に落とす。
   const asking = await mkdtemp(join(root, "home-"))
-  const friction = { ...auto, askOnApproval: 0.5, thresholds: { approval: 0.8 }, allowNamedFileRestore: true }
+  const friction = {
+    ...auto,
+    denyCommands: [...auto.denyCommands, "git checkout * -- *", "git checkout * . *"],
+    askOnApproval: 0.5,
+    thresholds: { approval: 0.8 },
+    allowNamedFileRestore: true,
+  }
   await withServer(installed, { active: true, home: asking, plugin: friction }, async (turn) => {
     // 名指しのファイルの git restore は固定の拒否から外れ、モデルの判定に回る。作業ツリー全体は拒否のまま。
     for (const name of ["named-a.md", "named-b.md"]) await writeFile(file(name), "committed")
@@ -608,6 +614,29 @@ try {
       restored.state === "error" &&
         restored.reviews === 0 &&
         /denyCommands: git restore/.test(restored.error) &&
+        (await readFile(file("named-b.md"), "utf8")) === "changed",
+      restored,
+    )
+    // 名指しのファイルの git checkout <コミットID> -- も同じ扱い。作業ツリー全体は拒否のまま。
+    const commit = execFileSync("git", ["-C", work, "rev-parse", "--short=12", "HEAD"], { encoding: "utf8" }).trim()
+    await writeFile(file("named-a.md"), "changed again")
+    restored = await turn("named-a.md を元に戻してください。（smoke:承認あり）", "shell", {
+      command: `git checkout ${commit} -- named-a.md`,
+    })
+    expect(
+      "名指しのファイルの git checkout <コミットID> -- は、固定の拒否に当たらずモデルの判定で実行される",
+      restored.state === "completed" &&
+        !restored.asked &&
+        restored.reviews >= 1 &&
+        (await readFile(file("named-a.md"), "utf8")) === "committed",
+      restored,
+    )
+    restored = await turn("元に戻してください。（smoke:承認あり）", "shell", { command: `git checkout ${commit} -- .` })
+    expect(
+      "git checkout <コミットID> -- . は、承認があっても固定の拒否で拒否され、ほかの変更が残る",
+      restored.state === "error" &&
+        restored.reviews === 0 &&
+        /denyCommands: git checkout/.test(restored.error) &&
         (await readFile(file("named-b.md"), "utf8")) === "changed",
       restored,
     )

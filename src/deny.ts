@@ -204,6 +204,9 @@ const RESERVED = new Set([
 
 /** allowNamedFileRestore で外す規則。ひな型の書き方と同じ文字列のときだけ外す。 */
 const RESTORE_RULE = "git restore *"
+const CHECKOUT_RULE = "git checkout * -- *"
+/** 名指しのファイルの git checkout で、戻し元に認めるコミットID。16進（大文字・小文字）の 7〜40 字だけ（ブランチ名・`~`・`^`・`..` は認めない）。 */
+const COMMIT_ID = /^[0-9a-fA-F]{7,40}$/
 /** 名指しのファイルのパス。英数字・_・.・/・- だけで、最後の要素が拡張子つきのファイル名。 */
 const PATH_WORD = /^[A-Za-z0-9_./-]+$/
 const FILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_-]+$/
@@ -217,32 +220,44 @@ function isNamedFile(word: string): boolean {
 }
 
 /**
- * 名指しのファイルだけを戻す git restore か。正規化の前の語で、`git restore <パス…>` か
- * `git -C <dir> restore <パス…>` の形だけを認める（先頭の `--` は可、ほかのオプションは不可）。
+ * 名指しのファイルだけを戻す git restore か git checkout なら、外す規則を返す。正規化の前の語で、次の形だけを認める。
+ * - `git [-C <dir>] restore [--] <パス…>`（ほかのオプションは不可）→ `git restore *`
+ * - `git [-C <dir>] checkout [<コミットID>] -- <パス…>`（`--` は必須、ほかのオプションは不可）→ `git checkout * -- *`
  * 入れ子の中身と、リダイレクト・展開・コマンド置換のある断片は認めない。OpenCode はコマンド置換や
  * サブシェルの内側も断片として渡すため、全文を解析した最上位のコマンド（topLevel）と語が一致するものだけを認める。
  */
-function isNamedFileRestore(unit: Unit, source: string, topLevel: ReadonlySet<string>): boolean {
-  if (unit.nested || /[<>$`]/.test(source) || !topLevel.has(JSON.stringify(unit.words))) return false
+function namedFileRule(unit: Unit, source: string, topLevel: ReadonlySet<string>): string | undefined {
+  if (unit.nested || /[<>$`]/.test(source) || !topLevel.has(JSON.stringify(unit.words))) return undefined
   const words = unit.words
   let i = 0
-  if (words[i] !== "git") return false
+  if (words[i] !== "git") return undefined
   i++
   if (words[i] === "-C") {
     // 値は、展開されない1つのディレクトリ（glob・波括弧・~ を含まない）だけを認める。
     const dir = words[i + 1]
-    if (dir === undefined || dir.startsWith("-") || !PATH_WORD.test(dir)) return false
+    if (dir === undefined || dir.startsWith("-") || !PATH_WORD.test(dir)) return undefined
     i += 2
   }
-  if (words[i] !== "restore") return false
-  i++
-  if (words[i] === "--") i++
-  const paths = words.slice(i)
-  return paths.length > 0 && paths.every(isNamedFile)
+  const named = (paths: readonly string[]) => paths.length > 0 && paths.every(isNamedFile)
+  if (words[i] === "restore") {
+    i++
+    if (words[i] === "--") i++
+    return named(words.slice(i)) ? RESTORE_RULE : undefined
+  }
+  if (words[i] === "checkout") {
+    i++
+    if (words[i] !== "--" && COMMIT_ID.test(words[i] ?? "")) i++
+    if (words[i] !== "--") return undefined
+    return named(words.slice(i + 1)) ? CHECKOUT_RULE : undefined
+  }
+  return undefined
 }
 
 export interface DenyOptions {
-  /** 拡張子のあるファイルを名指しした git restore を、規則 `git restore *` から外す。 */
+  /**
+   * 拡張子のあるファイルを名指しした git restore を規則 `git restore *` から、
+   * git checkout [<コミットID>] -- を規則 `git checkout * -- *` から外す。
+   */
   readonly allowNamedFileRestore?: boolean
 }
 
@@ -267,18 +282,23 @@ export function deniedCommand(
       : dialect === "posix"
         ? (parsePosix(content) ?? []).map((tokens) => ({ words: tokens.map(({ value }) => value), text: content }))
         : []
-  // 名指しのファイルの git restore の例外は、OpenCode から断片が届いた POSIX のシェルだけで、
+  // 名指しのファイルの git restore・git checkout の例外は、OpenCode から断片が届いた POSIX のシェルだけで、
   // 全文を解析できたときの最上位のコマンドに限る。
   // parsePosix は制御構文（if・while など）の構造を追わず、内側のコマンドも同じ階層に返すため、
   // 予約語で始まるコマンドがあれば、その操作では例外を効かせない。
-  const parsed = options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 ? parsePosix(content) : undefined
+  // OpenCode の断片にはリダイレクトが入らないことがあり、parsePosix も害のないリダイレクトを引数から落とすため、
+  // 全文にリダイレクト・展開・コマンド置換の記号があれば、その操作では例外を効かせない。
+  const parsed =
+    options.allowNamedFileRestore && dialect === "posix" && segments.length > 0 && !/[<>$`]/.test(content)
+      ? parsePosix(content)
+      : undefined
   const topLevel =
     parsed && !parsed.some((tokens) => RESERVED.has(tokens[0]?.value ?? ""))
       ? new Set(parsed.map((tokens) => JSON.stringify(tokens.map(({ value }) => value))))
       : undefined
   for (const source of sources)
     for (const unit of units(source.words, dialect, 0)) {
-      const skip = topLevel && isNamedFileRestore(unit, source.text, topLevel) ? RESTORE_RULE : undefined
+      const skip = topLevel ? namedFileRule(unit, source.text, topLevel) : undefined
       const rule = decide(denyCommands, unit.args, skip)
       if (rule !== undefined) return { rule, command: unit.args.join(" ") }
     }

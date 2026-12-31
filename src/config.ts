@@ -30,7 +30,7 @@ export interface Config {
   readonly askCommands: readonly string[]
   /** モデルを通さずに拒否するシェルのコマンド。断片ごとに、引数ごとに照合する。`!` で始まるものは除外。 */
   readonly denyCommands: readonly string[]
-  /** 拡張子のあるファイルを名指しした git restore を、denyCommands の `git restore *` から外す。 */
+  /** 拡張子のあるファイルを名指しした git restore と git checkout [<コミットID>] -- を、denyCommands の `git restore *`・`git checkout * -- *` から外す。 */
   readonly allowNamedFileRestore: boolean
   /** セッションまわりの道具（session_current・session_read）を登録する。審査の判定には関わらない。 */
   readonly sessionTools: boolean

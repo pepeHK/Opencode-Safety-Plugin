@@ -437,6 +437,129 @@ test("allowNamedFileRestore: オプション・ディレクトリ・glob・包�
   assert.equal(deniedNamed("git restore other.md", rules), undefined)
 })
 
+test("allowNamedFileRestore: 名指しのファイルの git checkout [<コミットID>] -- だけを、git checkout * -- * から外す", () => {
+  for (const command of [
+    "git checkout -- a.md",
+    "git checkout 40eea61 -- a.md",
+    "git checkout 40eea61 -- a.txt docs/b.md",
+    "git checkout 40eea610c4e2d1b9a3f5e6d7c8b9a0f1e2d3c4b5 -- a.md",
+    "git -C repo checkout 40eea61 -- a.md",
+    'git checkout 40eea61 -- "a.md"',
+    "git checkout 40eea61 -- .github/workflows/ci.yml",
+    "git checkout 40EEA61 -- a.md",
+  ])
+    assert.equal(deniedNamed(command), undefined, command)
+  // 設定がなければ、今と同じく拒否する。
+  assert.equal(denied("git checkout 40eea61 -- a.md")?.rule, "git checkout * -- *")
+  assert.equal(denied("git checkout -- a.md")?.rule, "git checkout * -- *")
+})
+
+test("allowNamedFileRestore: 作業ツリー全体・ディレクトリ・コミットIDでない戻し元・オプションのある git checkout は拒否のまま", () => {
+  for (const command of [
+    // 作業ツリー全体とディレクトリ
+    "git checkout 40eea61 -- .",
+    "git checkout -- .",
+    "git checkout 40eea61 -- src",
+    "git checkout 40eea61 -- docs/",
+    "git checkout 40eea61 -- Makefile",
+    "git checkout 40eea61 -- a.md src",
+    "git checkout 40eea61 --",
+    "git checkout --",
+    // glob・空白・展開・リダイレクト
+    "git checkout 40eea61 -- '*.md'",
+    "git checkout 40eea61 -- *.md",
+    "git checkout 40eea61 -- 'a b.md'",
+    "git checkout 40eea61 -- $F",
+    'git checkout "$(git rev-parse HEAD)" -- a.md',
+    "git checkout 40eea61 -- a.md > out.txt",
+    "git checkout 40eea61 -- :/a.md",
+    "git checkout 40eea61 -- a/../b.md",
+    // コミットIDでない戻し元
+    "git checkout HEAD -- a.md",
+    "git checkout main -- a.md",
+    "git checkout origin/dev -- a.md",
+    "git checkout 40eea61~1 -- a.md",
+    "git checkout 40eea61^ -- a.md",
+    "git checkout 40eea61...d750981 -- a.md",
+    "git checkout 40eea61..d750981 -- a.md",
+    "git checkout ~40eea61 -- a.md",
+    "git checkout 40eea6g -- a.md",
+    "git checkout 40eea6 -- a.md",
+    "git checkout 40eea610c4e2d1b9a3f5e6d7c8b9a0f1e2d3c4b5a -- a.md",
+    // オプション・前置き・包み・入れ子
+    "git checkout -f 40eea61 -- a.md",
+    "git checkout --force 40eea61 -- a.md",
+    "git checkout -p 40eea61 -- a.md",
+    "git checkout --ours -- a.md",
+    "git checkout 40eea61 --pathspec-from-file=list.txt --",
+    "git checkout 40eea61 a.md -- b.md",
+    "git -c x=y checkout 40eea61 -- a.md",
+    "git -C ~/x checkout 40eea61 -- a.md",
+    "/usr/bin/git checkout 40eea61 -- a.md",
+    "env X=1 git checkout 40eea61 -- a.md",
+    "sh -c 'git checkout 40eea61 -- a.md'",
+    "eval git checkout 40eea61 -- a.md",
+  ])
+    assert.ok(deniedNamed(command), command)
+  // 作業ツリー全体は、ほかの checkout の規則にも当たる（最後に一致した規則で返る）。
+  assert.equal(deniedNamed("git checkout 40eea61 -- .")?.rule, "git checkout * . *")
+  // 外すのは git checkout * -- * だけで、同じ断片がほかの規則に当たれば拒否する。
+  const rules = ["git checkout * -- *", "git checkout * -- secret.md *"]
+  assert.equal(deniedNamed("git checkout 40eea61 -- secret.md", rules)?.rule, "git checkout * -- secret.md *")
+  assert.equal(deniedNamed("git checkout 40eea61 -- other.md", rules), undefined)
+  // 別の断片が拒否の規則に一致すれば拒否する。
+  assert.ok(deniedNamed(["git checkout 40eea61 -- a.md", "git clean -fd"]))
+  // 最上位でなく、内側の断片として届いたものには効かない。
+  assert.ok(
+    deniedCommand(RULES, "echo $(git checkout 40eea61 -- a.md)", ["echo $(git checkout 40eea61 -- a.md)", "git checkout 40eea61 -- a.md"], "posix", {
+      allowNamedFileRestore: true,
+    }),
+  )
+  assert.ok(deniedCommand(RULES, "if true; then git checkout 40eea61 -- a.md; fi", ["git checkout 40eea61 -- a.md"], "posix", { allowNamedFileRestore: true }))
+})
+
+test("allowNamedFileRestore: 全文にリダイレクト・展開があれば、断片に入っていなくても名指しの例外を効かせない", () => {
+  // OpenCode の断片にリダイレクトが入らない場合。全文と断片を分けて渡す。
+  for (const [content, segment] of [
+    ["git checkout 40eea61 -- a.md >/dev/null", "git checkout 40eea61 -- a.md"],
+    ["git checkout 40eea61 -- a.md 2>&1", "git checkout 40eea61 -- a.md"],
+    ["git checkout -- a.md 2>/dev/null", "git checkout -- a.md"],
+    ["git restore a.md >/dev/null", "git restore a.md"],
+    ["git restore a.md 2>&1", "git restore a.md"],
+    ["git restore a.md && echo $HOME", "git restore a.md"],
+  ] as const)
+    assert.ok(deniedCommand(RULES, content, [segment], "posix", { allowNamedFileRestore: true }), content)
+  // 記号のない全文では、これまでどおり外す。
+  assert.equal(deniedCommand(RULES, "git checkout 40eea61 -- a.md", ["git checkout 40eea61 -- a.md"], "posix", { allowNamedFileRestore: true }), undefined)
+  assert.equal(deniedCommand(RULES, "git restore a.md", ["git restore a.md"], "posix", { allowNamedFileRestore: true }), undefined)
+})
+
+test("allowNamedFileRestore: -- のない git checkout の判定は変えない", () => {
+  // どの固定の拒否にも当たらない形は、設定の有無にかかわらず当たらない。
+  for (const command of ["git checkout 40eea61 a.md", "git checkout main", "git checkout -b feat/x"]) {
+    assert.equal(denied(command), undefined, command)
+    assert.equal(deniedNamed(command), undefined, command)
+  }
+  // 固定の拒否に当たる形は、設定の有無にかかわらず同じ規則で拒否する。
+  for (const command of ["git checkout .", "git checkout -f main", "git checkout --force main"])
+    assert.equal(deniedNamed(command)?.rule, denied(command)?.rule, command)
+})
+
+test("allowNamedFileRestore: 名指しの git checkout も安全な操作の一覧には入らず、モデルの判定に回る", () => {
+  const operation: Operation = {
+    action: "shell",
+    content: "git checkout 40eea61 -- a.md",
+    segments: ["git checkout 40eea61 -- a.md"],
+    directory: "/work",
+    complete: true,
+    shell: "posix",
+  }
+  assert.equal(applyRules(operation, [], [], RULES, { allowNamedFileRestore: true }), undefined)
+  assert.equal(applyRules(operation, [], [], RULES)?.effect, "deny")
+  assert.equal(applyRules({ ...operation, complete: false }, [], [], RULES, { allowNamedFileRestore: true })?.effect, "deny")
+  assert.equal(applyRules({ ...operation, shell: undefined }, [], [], RULES, { allowNamedFileRestore: true })?.effect, "deny")
+})
+
 test("allowNamedFileRestore: ステージの取り消しの除外は今のまま", () => {
   for (const command of ["git restore --staged a.md", "git restore -S a.md", "git restore --staged --source=HEAD a.md"])
     assert.equal(deniedNamed(command), undefined, command)
